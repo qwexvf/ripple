@@ -160,3 +160,26 @@ fn rows_carry_their_line_and_its_text() {
     );
     assert!(run(&["locate", "load", "user", "--touches"]).contains('←'));
 }
+
+/// `ripple ... | head -1` used to panic with "failed printing to stdout: Broken
+/// pipe" and exit 101 (#167).
+#[cfg(unix)]
+#[test]
+fn a_reader_that_stops_early_is_not_a_crash() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ripple"))
+        .arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run ripple");
+    // close the read end before ripple writes, which is what `head` does once satisfied
+    drop(child.stdout.take());
+    let out = child.wait_with_output().expect("wait for ripple");
+    assert!(out.status.success(), "exited {:?}", out.status);
+    assert!(
+        out.stderr.is_empty(),
+        "printed to stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
