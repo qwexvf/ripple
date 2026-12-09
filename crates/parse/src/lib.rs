@@ -103,6 +103,10 @@ pub struct RefRec {
     /// `default` so a cache written before this field still loads.
     #[serde(default)]
     pub qualifier: Option<String>,
+    /// The function is named as a value (`addCallback(self._onsuccess)`), not
+    /// called here. Resolved like a call, linked as a reference (#176).
+    #[serde(default)]
+    pub value: bool,
 }
 
 /// A local identifier → type-name binding (`const b = new Bar()`, `(b: Bar)`).
@@ -610,7 +614,8 @@ fn extract_imports(tree: &Tree, matcher: &Matcher, src: &[u8]) -> Result<Vec<Imp
     Ok(out)
 }
 
-/// Reference sites, from `ref.call` / `ref.member` / `ref.recv` captures.
+/// Reference sites, from `ref.call` / `ref.member` / `ref.recv` captures. A
+/// `ref.value` capture in the same match marks the name as passed, not called.
 ///
 /// A `ref.ignore` capture marks a region where references don't count. Patterns
 /// in a tree-sitter query match independently, so a broad pattern can't be
@@ -633,12 +638,14 @@ fn extract_refs(tree: &Tree, matcher: &Matcher, src: &[u8]) -> Result<Vec<RefRec
         let mut member: Option<TsNode> = None;
         let mut recv: Option<TsNode> = None;
         let mut qualifier: Option<TsNode> = None;
+        let mut value = false;
         for cap in m.captures {
             match names[cap.index as usize] {
                 "ref.call" => call = Some(cap.node),
                 "ref.member" => member = Some(cap.node),
                 "ref.recv" => recv = Some(cap.node),
                 "ref.qualifier" => qualifier = Some(cap.node),
+                "ref.value" => value = true,
                 "ref.ignore" => {
                     let s = span_of(cap.node);
                     ignored.push(((s.start_line, s.start_col), (s.end_line, s.end_col)));
@@ -656,6 +663,7 @@ fn extract_refs(tree: &Tree, matcher: &Matcher, src: &[u8]) -> Result<Vec<RefRec
                     qualifier: qualifier
                         .and_then(|q| q.utf8_text(src).ok())
                         .map(str::to_owned),
+                    value,
                 });
             }
         } else if let Some(n) = member {
@@ -666,6 +674,7 @@ fn extract_refs(tree: &Tree, matcher: &Matcher, src: &[u8]) -> Result<Vec<RefRec
                     site: span_of(n),
                     receiver: Some(receiver_of(recv, src)),
                     qualifier: None,
+                    value,
                 });
             }
         }

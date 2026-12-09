@@ -477,6 +477,9 @@ struct DefIndex {
     /// added later is a candidate until someone rules it out, which is the
     /// direction that fails loudly.
     uncallable: HashSet<SymbolId>,
+    /// Functions and methods, by kind: the only things a function passed as a
+    /// value can name. An identifier argument is far more often a plain variable.
+    functions: HashMap<SymbolId, NodeKind>,
     /// [`lang::LanguageAdapter::linkage_family`] of the file each definition is in.
     /// A call resolved by name keeps only candidates from its own family (#134).
     family_of: HashMap<SymbolId, &'static str>,
@@ -569,6 +572,9 @@ fn index_defs(
                 idx.uncallable.insert(d.id);
             } else {
                 callable.insert(d.id);
+            }
+            if matches!(d.kind, NodeKind::Function | NodeKind::Method) {
+                idx.functions.insert(d.id, d.kind);
             }
             idx.root_of.insert(d.id, root);
             // an owner is anything the qualified name carries in front of the name
@@ -1165,7 +1171,9 @@ fn resolve_calls(
                         recv_type,
                         idx,
                         root,
-                        rules.member_fallback,
+                        // `f(obj.data)` names whatever field `obj` has: guessing by
+                        // name would link every same-named method in the repo
+                        rules.member_fallback && !r.value,
                     )
                 }
             }
@@ -1176,6 +1184,17 @@ fn resolve_calls(
         // candidate that cannot be called still divides the 1/N confidence.
         if r.kind == RefKind::Call {
             targets.retain(|id| !idx.uncallable.contains(id));
+        }
+        if r.value {
+            // a bare name can only be a free function: a method needs its receiver,
+            // and matching one by name turned the loop variable in
+            // `for (const [key, value] of body)` into a reference to a `value()` method
+            let bare = r.kind == RefKind::Call;
+            targets.retain(|id| match idx.functions.get(id) {
+                Some(NodeKind::Method) => !bare,
+                Some(_) => true,
+                None => false,
+            });
         }
         // a name shared across languages is a coincidence, not a call: the Rust
         // tests calling `client.lookup()` linked to a Java fixture's `lookup` (#134).
@@ -1195,7 +1214,11 @@ fn resolve_calls(
             sink.edges.push(Edge {
                 src: src_id,
                 dst: t,
-                kind: EdgeKind::Calls,
+                kind: if r.value {
+                    EdgeKind::References
+                } else {
+                    EdgeKind::Calls
+                },
                 confidence: cross_root_conf(idx, root, t, conf),
                 site: r.site,
                 source: EdgeSource::Extracted,

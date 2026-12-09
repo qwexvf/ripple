@@ -138,6 +138,7 @@ fn canonical() -> FileExtract {
             site: span(),
             receiver: Some(Receiver::Ident("r".to_owned())),
             qualifier: Some("q".to_owned()),
+            value: false,
         }],
         bindings: vec![BindRec {
             name: "n".to_owned(),
