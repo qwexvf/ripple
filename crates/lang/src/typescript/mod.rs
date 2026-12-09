@@ -40,6 +40,42 @@ fn listed_exports(program: tree_sitter::Node, src: &[u8]) -> HashSet<String> {
         .collect()
 }
 
+/// `export default …`, as opposed to a named export.
+fn is_default_export_statement(stmt: tree_sitter::Node) -> bool {
+    let mut cursor = stmt.walk();
+    let found = stmt.children(&mut cursor).any(|c| c.kind() == "default");
+    found
+}
+
+/// Does `stmt` make the top-level `name` the default export, as `export default name;`
+/// or `export { name as default }`?
+fn names_default(stmt: tree_sitter::Node, name: &str, src: &[u8]) -> bool {
+    let text = |n: tree_sitter::Node| n.utf8_text(src).unwrap_or_default();
+    if is_default_export_statement(stmt) {
+        return stmt
+            .child_by_field_name("value")
+            .is_some_and(|v| v.kind() == "identifier" && text(v) == name);
+    }
+    let mut cursor = stmt.walk();
+    let clauses: Vec<_> = stmt
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "export_clause")
+        .collect();
+    clauses.into_iter().any(|clause| {
+        let mut c = clause.walk();
+        let found = clause.named_children(&mut c).any(|spec| {
+            spec.kind() == "export_specifier"
+                && spec
+                    .child_by_field_name("name")
+                    .is_some_and(|n| text(n) == name)
+                && spec
+                    .child_by_field_name("alias")
+                    .is_some_and(|a| text(a) == "default")
+        });
+        found
+    })
+}
+
 /// The *local* names an `export { a, b as c }` statement re-exports. `b as c`
 /// yields `b`: the local definition is what is being marked exported (the alias a
 /// consumer imports under is issue #1).
@@ -222,6 +258,27 @@ impl LanguageAdapter for Adapter {
             cur = n.parent();
         }
         exported_by_a_list(def, src, listed)
+    }
+
+    /// `export default function f`, `export default class C`, or a top-level
+    /// definition named by `export default f;` / `export { f as default }`.
+    fn is_default_export(&self, def: tree_sitter::Node, name: &str, src: &[u8]) -> bool {
+        let Some(parent) = def.parent() else {
+            return false;
+        };
+        if parent.kind() == "export_statement" {
+            return is_default_export_statement(parent)
+                && parent.child_by_field_name("declaration") == Some(def);
+        }
+        if parent.kind() != "program" {
+            return false;
+        }
+        let mut cursor = parent.walk();
+        let found = parent
+            .named_children(&mut cursor)
+            .filter(|s| s.kind() == "export_statement")
+            .any(|stmt| names_default(stmt, name, src));
+        found
     }
 
     /// Methods/fields are qualified by their enclosing type (`Class.method`).
@@ -535,6 +592,57 @@ mod tests {
             .and_then(|e| e.named_child(0))
             .expect("function_declaration");
         assert!(Adapter::new().is_exported(decl, src.as_bytes()));
+    }
+
+    /// A default import binds to the definition marked here, whatever else the file
+    /// exports (#174).
+    #[test]
+    fn default_export_is_marked_in_every_spelling() {
+        let adapter = Adapter::new();
+        let cases = [
+            (
+                "export type T = {};\nexport default async function f() {}\n",
+                "f",
+                true,
+            ),
+            ("export default class C {}\n", "C", true),
+            ("function f() {}\nexport default f;\n", "f", true),
+            ("const f = () => 1;\nexport { f as default };\n", "f", true),
+            (
+                "export function f() {}\nexport default function g() {}\n",
+                "f",
+                false,
+            ),
+            ("export const f = 1;\n", "f", false),
+        ];
+        for (src, name, expected) in cases {
+            let tree = parse(Flavour::Ts, src);
+            let mut stack = vec![tree.root_node()];
+            let mut def = None;
+            while let Some(node) = stack.pop() {
+                let mut c = node.walk();
+                stack.extend(node.named_children(&mut c));
+                let named = |n: tree_sitter::Node| {
+                    n.child_by_field_name("name")
+                        .and_then(|x| x.utf8_text(src.as_bytes()).ok())
+                        == Some(name)
+                };
+                let is_def = match node.kind() {
+                    "function_declaration" | "class_declaration" => named(node),
+                    "lexical_declaration" => node.named_child(0).is_some_and(named),
+                    _ => false,
+                };
+                if is_def {
+                    def = Some(node);
+                }
+            }
+            let def = def.unwrap_or_else(|| panic!("no definition of {name} in {src}"));
+            assert_eq!(
+                adapter.is_default_export(def, name, src.as_bytes()),
+                expected,
+                "{src}"
+            );
+        }
     }
 
     /// Members of a type are scoped to it, not to the module: `Color.Red` is not

@@ -902,6 +902,7 @@ mod tests {
             span: span(),
             extra_spans: Vec::new(),
             is_exported: true,
+            is_default_export: false,
             is_test: false,
             risk: ir::RiskScores::default(),
             doc: None,

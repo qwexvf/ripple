@@ -464,6 +464,7 @@ fn extract_defs(
         if let (Some(kind), Some(def_node), Some(name)) = (kind, def_node, name) {
             // export/private + name qualification are language-specific → adapter.
             let qualified_name = adapter.qualified_name(kind, &name, def_node, src);
+            let is_default_export = adapter.is_default_export(def_node, &name, src);
             nodes.push(Node {
                 id: SymbolId::of(module_path, &qualified_name),
                 kind,
@@ -473,6 +474,7 @@ fn extract_defs(
                 span: span_of(def_node),
                 extra_spans: Vec::new(),
                 is_exported: adapter.is_exported_in(def_node, src, &listed),
+                is_default_export,
                 is_test: false,
                 risk: ir::RiskScores::default(),
                 doc: adapter.doc(def_node, src),
@@ -992,6 +994,7 @@ mod tests {
                     },
                     extra_spans: Vec::new(),
                     is_exported: true,
+                    is_default_export: true,
                     is_test: false,
                     risk: ir::RiskScores::default(),
                     doc: None,
