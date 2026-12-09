@@ -2409,3 +2409,44 @@ fn cpp_bare_call_in_a_member_scopes_to_its_own_class() {
         "and never the same-named method of an unrelated class (#120)"
     );
 }
+
+/// A Latin-1 test page used to abort the whole index with "stream did not contain
+/// valid UTF-8", so no graph was written at all (#166). Such files are decoded
+/// lossily and the rest of the repo still links.
+#[test]
+fn a_file_that_is_not_utf8_does_not_abort_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("a.py"), "def f():\n    return 1\n").unwrap();
+    std::fs::write(
+        root.join("b.py"),
+        "from a import f\n\ndef g():\n    return f()\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("latin1.html"), b"<p>abc\xf1def</p>\n").unwrap();
+    std::fs::write(
+        root.join("legacy.py"),
+        b"# caf\xe9\ndef h():\n    return 2\n",
+    )
+    .unwrap();
+
+    let r = resolve::build(root).expect("index despite non-UTF-8 files");
+
+    let name = |id: &SymbolId| {
+        r.nodes
+            .iter()
+            .find(|n| &n.id == id)
+            .map(|n| n.name.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        r.edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Calls && name(&e.src) == "g" && name(&e.dst) == "f"),
+        "g -> f still links"
+    );
+    assert!(
+        r.nodes.iter().any(|n| n.name == "h"),
+        "the non-UTF-8 file itself is still parsed"
+    );
+}

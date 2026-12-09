@@ -354,7 +354,7 @@ fn read_spec(
     module_path: &str,
 ) -> Option<(CachedFile, Change)> {
     let detector = lang::spec::detector_for(specs, canonical)?;
-    let source = std::fs::read_to_string(canonical).ok()?;
+    let source = parse::read_source(canonical).ok()?;
     if !detector.looks_like_one(&source) {
         return None;
     }
@@ -391,7 +391,7 @@ fn parse_one(
 ) -> Result<(CachedFile, Change)> {
     let adapter = lang::adapter_for(registry, canonical)
         .context("adapter vanished between discovery and parse")?;
-    let source = std::fs::read_to_string(canonical)
+    let source = parse::read_source(canonical)
         .with_context(|| format!("cannot read {}", canonical.display()))?;
     let hash = parse::content_hash(&source);
 

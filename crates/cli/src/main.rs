@@ -237,8 +237,8 @@ fn cmd_parse(args: &[String]) -> Result<()> {
     let file: PathBuf = positional(args).context(USAGE)?.into();
     let adapter = lang::for_path(&file)
         .with_context(|| format!("no language adapter for {}", file.display()))?;
-    let source = std::fs::read_to_string(&file)
-        .with_context(|| format!("cannot read {}", file.display()))?;
+    let source =
+        parse::read_source(&file).with_context(|| format!("cannot read {}", file.display()))?;
     let nodes = parse::extract(&source, adapter.as_ref())?;
 
     if json {
@@ -1198,7 +1198,7 @@ fn stale_modules(
         .iter()
         .filter(|m| {
             stamps.get(**m).is_some_and(|stamp| {
-                std::fs::read_to_string(&stamp.canonical)
+                parse::read_source(&stamp.canonical)
                     .map_or(true, |text| parse::content_hash(&text) != stamp.hash)
             })
         })
@@ -1513,7 +1513,7 @@ impl Sources {
             .files
             .entry(module_path.to_owned())
             .or_insert_with(|| {
-                std::fs::read_to_string(&path)
+                parse::read_source(&path)
                     .ok()
                     .map(|t| t.lines().map(str::to_owned).collect())
             })
