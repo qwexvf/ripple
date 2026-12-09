@@ -1027,10 +1027,12 @@ fn a_binding_is_scoped_to_the_function_that_declares_it() {
     let admin_send = SymbolId::of("clients.ts", "AdminClient.send");
     let user_send = SymbolId::of("clients.ts", "UserClient.send");
 
+    // only the `send` targets: `new AdminClient()` is a call to the class as well
     let targets = |src: SymbolId| -> Vec<SymbolId> {
         r.edges
             .iter()
             .filter(|e| e.kind == EdgeKind::Calls && e.src == src)
+            .filter(|e| e.dst == admin_send || e.dst == user_send)
             .map(|e| e.dst)
             .collect()
     };
@@ -2448,5 +2450,71 @@ fn a_file_that_is_not_utf8_does_not_abort_the_index() {
     assert!(
         r.nodes.iter().any(|n| n.name == "h"),
         "the non-UTF-8 file itself is still parsed"
+    );
+}
+
+/// A call to a class runs its constructor, but only the class was credited, so
+/// impact on the `__init__` / `constructor` a fix changed reached nothing (#175).
+/// TypeScript's `new Ky()` was not a call at all.
+#[test]
+fn constructing_a_class_calls_its_constructor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("ky.ts"),
+        "export class Ky {\n  constructor(public x: number) {}\n}\n\
+         export class Bare {}\n\
+         export function make() { return new Ky(1); }\n\
+         export function plain() { return new Bare(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("ser.py"),
+        "class Deserializer:\n    def __init__(self, s):\n        self.s = s\n\n\
+         def load(s):\n    return Deserializer(s)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("use.py"),
+        "from ser import Deserializer\n\ndef go():\n    return Deserializer(\"x\")\n",
+    )
+    .unwrap();
+
+    let r = resolve::build(root).unwrap();
+    let calls = |src: SymbolId, dst: SymbolId| {
+        r.edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Calls && e.src == src && e.dst == dst)
+    };
+    let id = SymbolId::of;
+    for (caller, class, ctor) in [
+        (
+            id("ky.ts", "make"),
+            id("ky.ts", "Ky"),
+            id("ky.ts", "Ky.constructor"),
+        ),
+        (
+            id("ser.py", "load"),
+            id("ser.py", "Deserializer"),
+            id("ser.py", "Deserializer.__init__"),
+        ),
+        (
+            id("use.py", "go"),
+            id("ser.py", "Deserializer"),
+            id("ser.py", "Deserializer.__init__"),
+        ),
+    ] {
+        assert!(
+            calls(caller, class),
+            "construction is not a call to the class"
+        );
+        assert!(
+            calls(caller, ctor),
+            "construction does not reach the constructor"
+        );
+    }
+    assert!(
+        calls(id("ky.ts", "plain"), id("ky.ts", "Bare")),
+        "a class without a constructor is still called"
     );
 }

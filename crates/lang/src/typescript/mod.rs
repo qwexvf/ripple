@@ -224,6 +224,10 @@ impl LanguageAdapter for Adapter {
         exported_by_a_list(def, src, listed)
     }
 
+    fn constructor_names(&self) -> &'static [&'static str] {
+        &["constructor"]
+    }
+
     /// Methods/fields are qualified by their enclosing type (`Class.method`).
     fn qualified_name(
         &self,

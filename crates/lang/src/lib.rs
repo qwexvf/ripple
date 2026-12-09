@@ -240,6 +240,13 @@ pub trait LanguageAdapter: Send + Sync {
         false
     }
 
+    /// Method names that construct their class (`__init__`, `constructor`). A call
+    /// that reaches a class also reaches the one it defines, so impact on a
+    /// constructor finds the code that builds instances (#175). Default: none.
+    fn constructor_names(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Does a bare call see every top-level definition in the calling file's
     /// directory, exported or not? Default: no.
     ///

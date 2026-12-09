@@ -31,6 +31,10 @@ impl LanguageAdapter for Adapter {
         "python"
     }
 
+    fn constructor_names(&self) -> &'static [&'static str] {
+        &["__init__"]
+    }
+
     fn grammar(&self) -> tree_sitter::Language {
         tree_sitter_python::LANGUAGE.into()
     }
