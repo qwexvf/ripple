@@ -160,3 +160,44 @@ fn rows_carry_their_line_and_its_text() {
     );
     assert!(run(&["locate", "load", "user", "--touches"]).contains('←'));
 }
+
+/// Issue titles quote flags (`--replace, ...`), and `locate` refused them with no way
+/// out: `--` itself was an unknown flag (#168). After `--` every word is task text,
+/// including ones that look like this command's own flags.
+#[test]
+fn double_dash_ends_flags_for_free_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("a.ts"),
+        "export function replaceFlag() { return 1; }\n",
+    )
+    .unwrap();
+    let root = tmp.path().to_str().unwrap();
+    assert!(ripple(&["index", root]).status.success());
+
+    for cmd in ["locate", "search"] {
+        let out = ripple(&[cmd, "--root", root, "--", "--replace", "flag", "--json"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{cmd} exited {:?}: {stderr}",
+            out.status
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("replaceFlag"),
+            "{cmd} found nothing: {stdout}"
+        );
+        // `--json` after `--` is a word to search for, not the output format
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&stdout).is_err(),
+            "{cmd} treated a word after -- as --json"
+        );
+    }
+
+    let out = ripple(&["locate", "--root", root, "--", "--help"]);
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).starts_with("usage:"),
+        "--help after -- is task text"
+    );
+}
