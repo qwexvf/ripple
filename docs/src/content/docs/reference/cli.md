@@ -10,7 +10,8 @@ sidebar:
 ripple parse <file> [--json]
 ripple index <path>... [--calls lsp [--calls-budget 120s]]
 ripple neighbors <symbol> [--in|--out] [--depth N] [--in-file <substr>] [--root <path>] [--json]
-ripple locate <task words...> [--budget N] [--root <path>] [--json]
+ripple locate [--] <task words...> [--budget N] [--root <path>] [--json]
+ripple search [--] <words...> [--budget N] [--root <path>] [--json]
 ripple impact <symbol>... [--budget N] [--in-file <substr>] [--root <path>] [--json] [--verify lsp]
 ripple review [<base>] [--budget N] [--root <path>] [--json] [--verify lsp]
 ripple path <from> <to> [--depth 6] [--limit 3] [--root <path>] [--json]
@@ -159,6 +160,10 @@ answer's size and `impact` gives the same thing ranked. `--budget` defaults to 1
 falls inside a run of equally-ranked candidates it says so, so a thin ranking is never
 mistaken for a confident one. Use this before `impact`/`neighbors`, which want the exact
 name `locate` hands you.
+
+Task text that starts with `--` (an issue title quoting a flag) goes after `--`, which ends
+flag parsing: `ripple locate --root ../api -- --replace flag`. Every word after it is task
+text, even one spelled like a flag of `locate`. The same holds for `search`.
 
 ## `ripple search <words...>`
 

@@ -57,7 +57,13 @@ fn is_broken_pipe(e: &anyhow::Error) -> bool {
 }
 
 fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // after `--` every word is a positional, so `--help` there is task text, not a request
+    if let Some(i) = args.iter().position(|a| a == "--") {
+        let tail = args.split_off(i + 1);
+        args.pop();
+        LITERAL_TAIL.get_or_init(|| tail);
+    }
     // before dispatch, because every command has to answer them and none of them
     // owns the answer: `ripple index --help` used to reach `cmd_index`, where an
     // unrecognised flag is dropped by `positionals` and the empty root list falls
@@ -98,7 +104,7 @@ fn run() -> Result<()> {
     }
 }
 
-const USAGE: &str = "usage:\n  ripple parse <file> [--json]\n  ripple index <path>... [--calls lsp [--calls-budget 120s]] [--debug]   (--calls lsp: call edges from a language server; --debug: per-phase timings to stderr)\n  ripple neighbors <symbol> [--in|--out] [--depth N] [--in-file <substr>] [--root <path>] [--json]\n  ripple locate <task words...> [--budget N] [--root <path>] [--json] [--touches] [--debug]   (where do I start for this task? --touches: one-hop preview per hit)\n  ripple search <words...> [--budget N] [--root <path>] [--json]   (symbols by name, best first)\n  ripple impact <symbol>... [--budget N] [--in-file <substr>] [--root <path>] [--json] [--verify lsp] [--sync]\n  ripple review [<base>] [--budget N] [--root <path>] [--json] [--verify lsp] [--sync]\n    --sync   (rebuild from the working tree in memory before answering, so edits since the last index are reflected — no re-index, nothing persisted)\n    --verify lsp [--verify-budget 2s] [--floor-contradicted|--drop-contradicted]  (upgrade call edges from a language server)\n  ripple path <from> <to> [--depth 6] [--limit 3] [--root <path>] [--json]   (how does A reach B?)\n  ripple risk <symbol|file> [--root <path>] [--json]\n  ripple mcp [--root <path>]   (MCP server over stdio for AI agents)\n  ripple daemon [run] [--max-resident 8]   (resident, file-watching index server; systemd-friendly)\n    ripple daemon register <path> | status | stop   (talk to a running daemon over its socket)\n  ripple eval [--commits N] [--skip N] [--weights <spec>] [--root <path>]   (held-out co-change recall)\n    --risk                                        (do the risk terms rank the files a later fix touched?)\n    --review [--budget N] [--cases N] [--converge 0.6] [--escape-days 7] [--max-introducer-files 40]   (does review rank the defective symbol within the change that introduced it? bulk introducers dropped)\n    --vs-grep [--budget N] [--commits N]   (does the blast radius beat grep at predicting co-change, and at what token cost?)\n    --oracle lsp [--sample N] [--granularity function|file]   (agree with a language server?)\n  ripple stats [--transcripts <dir>] [--project <substr>] [--exclude <substr>] [--days N] [--arms <file>] [--json]   (ripple vs text search in Claude Code transcripts: tokens read, results used)\n  ripple lsp doctor [--root <path>] [--budget 10s] [--json]   (are language servers usable here?)\n  ripple lsp trust [--root <path>]   (allow this repo's own .ripple/lsp.json to launch servers)\n  ripple --help\n  ripple --version";
+const USAGE: &str = "usage:\n  ripple parse <file> [--json]\n  ripple index <path>... [--calls lsp [--calls-budget 120s]] [--debug]   (--calls lsp: call edges from a language server; --debug: per-phase timings to stderr)\n  ripple neighbors <symbol> [--in|--out] [--depth N] [--in-file <substr>] [--root <path>] [--json]\n  ripple locate [--] <task words...> [--budget N] [--root <path>] [--json] [--touches] [--debug]   (where do I start for this task? --touches: one-hop preview per hit)\n  ripple search [--] <words...> [--budget N] [--root <path>] [--json]   (symbols by name, best first)\n  ripple impact <symbol>... [--budget N] [--in-file <substr>] [--root <path>] [--json] [--verify lsp] [--sync]\n  ripple review [<base>] [--budget N] [--root <path>] [--json] [--verify lsp] [--sync]\n    --sync   (rebuild from the working tree in memory before answering, so edits since the last index are reflected — no re-index, nothing persisted)\n    --verify lsp [--verify-budget 2s] [--floor-contradicted|--drop-contradicted]  (upgrade call edges from a language server)\n  ripple path <from> <to> [--depth 6] [--limit 3] [--root <path>] [--json]   (how does A reach B?)\n  ripple risk <symbol|file> [--root <path>] [--json]\n  ripple mcp [--root <path>]   (MCP server over stdio for AI agents)\n  ripple daemon [run] [--max-resident 8]   (resident, file-watching index server; systemd-friendly)\n    ripple daemon register <path> | status | stop   (talk to a running daemon over its socket)\n  ripple eval [--commits N] [--skip N] [--weights <spec>] [--root <path>]   (held-out co-change recall)\n    --risk                                        (do the risk terms rank the files a later fix touched?)\n    --review [--budget N] [--cases N] [--converge 0.6] [--escape-days 7] [--max-introducer-files 40]   (does review rank the defective symbol within the change that introduced it? bulk introducers dropped)\n    --vs-grep [--budget N] [--commits N]   (does the blast radius beat grep at predicting co-change, and at what token cost?)\n    --oracle lsp [--sample N] [--granularity function|file]   (agree with a language server?)\n  ripple stats [--transcripts <dir>] [--project <substr>] [--exclude <substr>] [--days N] [--arms <file>] [--json]   (ripple vs text search in Claude Code transcripts: tokens read, results used)\n  ripple lsp doctor [--root <path>] [--budget 10s] [--json]   (are language servers usable here?)\n  ripple lsp trust [--root <path>]   (allow this repo's own .ripple/lsp.json to launch servers)\n  ripple --help\n  ripple --version";
 
 /// Where `root`'s own database would live.
 fn own_db_path(root: &Path) -> PathBuf {
@@ -194,7 +200,8 @@ fn flag_tables() -> &'static (HashSet<&'static str>, HashSet<&'static str>) {
                 // alternatives it was documenting)
                 for alt in tok.split('|') {
                     let flag = alt.trim_matches(|c| "[]|".contains(c));
-                    if !flag.starts_with("--") {
+                    // `[--]` documents the end-of-flags marker, which is not a flag
+                    if !flag.starts_with("--") || flag == "--" {
                         continue;
                     }
                     known.insert(flag);
@@ -239,8 +246,15 @@ fn reject_unknown_flags(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The words after `--` on the command line (POSIX end of flags).
+///
+/// They are cut off before any command sees its arguments, so no flag check can
+/// mistake one for a flag; `positionals` appends them. `locate` and `search` take
+/// free text, and issue titles often quote a flag (`--replace, ...`).
+static LITERAL_TAIL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
 /// Positional args, correctly skipping `--flag value` pairs (so `--root X` never
-/// leaks `X` as a positional).
+/// leaks `X` as a positional), followed by everything after `--`.
 fn positionals(args: &[String]) -> Vec<&String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -257,6 +271,7 @@ fn positionals(args: &[String]) -> Vec<&String> {
             i += 1;
         }
     }
+    out.extend(LITERAL_TAIL.get().into_iter().flatten());
     out
 }
 
