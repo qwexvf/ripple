@@ -2450,3 +2450,71 @@ fn a_file_that_is_not_utf8_does_not_abort_the_index() {
         "the non-UTF-8 file itself is still parsed"
     );
 }
+
+/// A function handed to someone else (`addCallback(self._onsuccess)`,
+/// `registerTransitionHooks(applyLeave)`) had no edge, so impact on it reached
+/// nothing (#176). Plain variables and field accesses passed the same way must not
+/// gain edges.
+#[test]
+fn a_function_passed_as_a_value_is_referenced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("files.py"),
+        "class Store:\n    def _onsuccess(self, r):\n        return r\n\n\
+         \x20   def data(self):\n        return 1\n\n\
+         \x20   def stat(self, d, obj):\n        d.addCallback(self._onsuccess)\n        d.use(obj.data)\n        return d\n\n\
+         def norm(x):\n    return x\n\n\
+         LIMIT = 3\n\n\
+         def go(xs):\n    return sorted(xs, key=norm, n=LIMIT)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("hooks.ts"),
+        "export function applyLeave() { return 1; }\nexport const LIMIT = 3;\n\
+         export function register(a: unknown, b: unknown) { return [a, b]; }\n\
+         export function ensure() { register(applyLeave, LIMIT); }\n\
+         export const body = { value() { return 1; } };\n\
+         export function size(xs: [string, number][]) {\n  for (const [key, value] of xs) { register(key, value); }\n}\n\
+         export class T {\n  #done() { return 0; }\n  wire(el: { on(f: unknown): void }) { el.on(this.#done); }\n}\n",
+    )
+    .unwrap();
+
+    let r = resolve::build(root).unwrap();
+    let refs = |src: SymbolId| -> Vec<SymbolId> {
+        let mut v: Vec<SymbolId> = r
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::References && e.src == src)
+            .map(|e| e.dst)
+            .collect();
+        v.sort_by_key(|id| id.0);
+        v
+    };
+    let id = SymbolId::of;
+    assert_eq!(
+        refs(id("files.py", "Store.stat")),
+        vec![id("files.py", "Store._onsuccess")],
+        "self._onsuccess is referenced; obj.data is not guessed by name"
+    );
+    assert_eq!(refs(id("files.py", "go")), vec![id("files.py", "norm")]);
+    assert_eq!(
+        refs(id("hooks.ts", "ensure")),
+        vec![id("hooks.ts", "applyLeave")]
+    );
+    assert_eq!(
+        refs(id("hooks.ts", "T.wire")),
+        vec![id("hooks.ts", "T.#done")]
+    );
+    assert_eq!(
+        refs(id("hooks.ts", "size")),
+        vec![],
+        "a loop variable is not the object-literal method that shares its name"
+    );
+    assert!(
+        !r.edges.iter().any(|e| e.kind == EdgeKind::Calls
+            && e.src == id("files.py", "Store.stat")
+            && e.dst == id("files.py", "Store._onsuccess")),
+        "a function passed along is not called here"
+    );
+}
