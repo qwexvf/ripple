@@ -641,11 +641,68 @@ fn link(
         };
         resolve_calls(f, root, idx, module_id, &scope, rules, &mut sink);
     }
+    credit_constructors(files, registry, &mut sink.edges);
     // deterministic node order: edge order already is, and the store keys by id,
     // but a stable node list keeps two indexes of one tree comparable
     let mut external_nodes: Vec<Node> = sink.externals.into_values().collect();
     external_nodes.sort_by_key(|n| n.id.0);
     (sink.edges, external_nodes)
+}
+
+/// A call that reaches a class also reaches its constructor (`Cls()` runs
+/// `Cls.__init__`, `new Ky()` runs `Ky.constructor`).
+///
+/// The call is resolved to the class, which is right for "who uses this type",
+/// but the constructor itself was left with no callers, so impact on the
+/// `__init__` a fix changed reached nothing (#175). The copy keeps the call's
+/// confidence and site: it is the same call, seen from the method it runs.
+fn credit_constructors(
+    files: &[CachedFile],
+    registry: &[Box<dyn LanguageAdapter>],
+    edges: &mut Vec<Edge>,
+) {
+    let mut ctors: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
+    for f in files {
+        let Some(adapter) = lang::adapter_for(registry, &f.canonical) else {
+            continue;
+        };
+        let names = adapter.constructor_names();
+        if names.is_empty() {
+            continue;
+        }
+        let defs = &f.extract.defs;
+        for class in defs.iter().filter(|n| n.kind == NodeKind::Class) {
+            let found: Vec<SymbolId> = defs
+                .iter()
+                .filter(|m| {
+                    m.kind == NodeKind::Method
+                        && names.iter().any(|ctor| {
+                            m.qualified_name.strip_suffix(ctor).is_some_and(|owner| {
+                                owner.strip_suffix('.') == Some(class.qualified_name.as_str())
+                            })
+                        })
+                })
+                .map(|m| m.id)
+                .collect();
+            if !found.is_empty() {
+                ctors.insert(class.id, found);
+            }
+        }
+    }
+    if ctors.is_empty() {
+        return;
+    }
+    let credited: Vec<Edge> = edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls)
+        .flat_map(|e| {
+            ctors.get(&e.dst).into_iter().flatten().map(|&ctor| Edge {
+                dst: ctor,
+                ..e.clone()
+            })
+        })
+        .collect();
+    edges.extend(credited);
 }
 
 /// The two accumulators `link` fills as it resolves each file: the edge list and

@@ -281,6 +281,10 @@ impl LanguageAdapter for Adapter {
         found
     }
 
+    fn constructor_names(&self) -> &'static [&'static str] {
+        &["constructor"]
+    }
+
     /// Methods/fields are qualified by their enclosing type (`Class.method`).
     fn qualified_name(
         &self,
