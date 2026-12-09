@@ -2450,3 +2450,30 @@ fn a_file_that_is_not_utf8_does_not_abort_the_index() {
         "the non-UTF-8 file itself is still parsed"
     );
 }
+
+/// `this.#retry()` is a call like `this.retry()`, but the member-call pattern only
+/// matched a `property_identifier`, so a `#private` method had no callers and impact
+/// on it reached nothing (#173, sindresorhus/ky).
+#[test]
+fn private_method_calls_link_to_the_method() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("ky.ts"),
+        "export class Ky {\n  async #retry() { return 1; }\n  async run() { return this.#retry(); }\n\
+         static again(ky: Ky) { return ky.#retry(); }\n}\n",
+    )
+    .unwrap();
+
+    let r = resolve::build(root).unwrap();
+    let retry = SymbolId::of("ky.ts", "Ky.#retry");
+    for caller in ["Ky.run", "Ky.again"] {
+        let src = SymbolId::of("ky.ts", caller);
+        assert!(
+            r.edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Calls && e.src == src && e.dst == retry),
+            "no Calls edge from {caller} to Ky.#retry"
+        );
+    }
+}
