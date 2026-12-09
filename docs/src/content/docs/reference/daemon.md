@@ -54,6 +54,10 @@ Registrations survive a restart. Each registered root is written to
 background. A root that no longer exists or has lost its project marker is dropped from the
 file. To stop watching a project for good, delete its line.
 
+A root indexed together with others (`ripple index api web`) is re-indexed as that whole
+set, and the shared graph stays under the first root. A watch covers only the tree it was
+registered for, so register each root whose edits should trigger a rebuild.
+
 ## Wire protocol
 
 Newline-delimited JSON over a Unix domain socket — one request object, one response line:
