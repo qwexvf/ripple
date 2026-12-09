@@ -13,6 +13,19 @@ use tree_sitter::{
     Node as TsNode, Parser, Query, QueryCursor, QueryMatch, QueryPredicateArg, Tree,
 };
 
+/// Read a source file, replacing bytes that are not UTF-8 instead of failing.
+///
+/// Fixtures in legacy encodings (a Latin-1 test page) are common in real repos, and
+/// one of them used to abort the whole index. Every read whose text gets parsed or
+/// hashed goes through here, so the staleness check agrees with what was indexed.
+pub fn read_source(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
 /// The content hash a `CachedFile` is keyed on. One definition, because both the
 /// indexer (is this file unchanged?) and the query side (is this answer still
 /// true?) have to agree on what "unchanged" means.
