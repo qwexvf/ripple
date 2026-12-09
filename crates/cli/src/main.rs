@@ -18,6 +18,45 @@ use store::{Dir, GraphStore, InMemoryGraph, RedbStore};
 use verify::{bare_name, is_callable_name};
 
 fn main() -> Result<()> {
+    quiet_on_closed_stdout();
+    match run() {
+        Err(e) if is_broken_pipe(&e) => std::process::exit(0),
+        other => other,
+    }
+}
+
+/// A reader that stops early (`ripple ... | head`) is a normal end of output, as in
+/// ripgrep. `println!` panics on EPIPE because Rust ignores SIGPIPE, and agents pipe
+/// into `head` all the time, so without this the panic shows up in their transcripts
+/// as a crash with exit 101.
+fn quiet_on_closed_stdout() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        // std's own wording for a failed print; the os error code keeps it from
+        // matching a panic that merely mentions a pipe
+        if msg.starts_with("failed printing to stdout") && msg.contains("(os error 32)") {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
+}
+
+/// Writes that go through `writeln!` + `?` (the MCP loop) surface EPIPE as an error
+/// instead of a panic.
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // before dispatch, because every command has to answer them and none of them
     // owns the answer: `ripple index --help` used to reach `cmd_index`, where an
