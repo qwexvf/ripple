@@ -2870,8 +2870,34 @@ fn cmd_eval(args: &[String]) -> Result<()> {
 /// The full-index build the daemon (re)runs for a project: index-then-load, the
 /// same pipeline `index`/`mcp` use, so a daemon graph is identical to a cold one.
 fn daemon_build(root: &Path) -> Result<InMemoryGraph> {
-    index_project(std::slice::from_ref(&root.to_path_buf()), None)?;
-    daemon::load_persisted(own_db_path(root))
+    index_project(&recorded_roots(root)?, None)?;
+    daemon::load_persisted(db_path(root)?)
+}
+
+/// Every root of the graph that answers for `root`, primary first, so a re-index
+/// rebuilds the set the graph was built from.
+///
+/// Narrowing a multi-root index to the one root being re-indexed drops the other
+/// repo's symbols from the shared graph, and re-indexing a secondary root on its
+/// own writes it a separate graph next to its pointer (#184). A root that was
+/// never indexed is its own set.
+fn recorded_roots(root: &Path) -> Result<Vec<PathBuf>> {
+    let db = db_path(root)?;
+    if !db.exists() {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    // `write_roots` keys rows by position, so the primary (where the graph lives)
+    // reads back first
+    let recorded: Vec<PathBuf> = RedbStore::open(db)
+        .read_roots()?
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    Ok(if recorded.is_empty() {
+        vec![root.to_path_buf()]
+    } else {
+        recorded
+    })
 }
 
 fn cmd_daemon(args: &[String]) -> Result<()> {
@@ -3316,21 +3342,7 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
 
     match name {
         "reindex" => {
-            // re-index the set the graph was built from, not just this root:
-            // narrowing a multi-root index to one root drops the other repo's
-            // symbols and leaves it pointing at a graph that no longer knows it
-            let store = RedbStore::open(db_path(root).map_err(|e| e.to_string())?);
-            let recorded: Vec<PathBuf> = store
-                .read_roots()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|(_, p)| p)
-                .collect();
-            let roots = if recorded.is_empty() {
-                vec![root.to_path_buf()]
-            } else {
-                recorded
-            };
+            let roots = recorded_roots(root).map_err(|e| e.to_string())?;
             let summary = index_project(&roots, None).map_err(|e| e.to_string())?;
             let db = db_path(root).map_err(|e| e.to_string())?;
             *graph = RedbStore::open(db).load().map_err(|e| e.to_string())?;
@@ -4407,6 +4419,64 @@ mod tests {
         assert!(
             synced.get(newfn).is_some(),
             "--sync rebuilds from the working tree and sees the new function"
+        );
+    }
+
+    /// The daemon re-indexed one root of a multi-root graph on its own: the primary's
+    /// shared graph lost the other repo, and the secondary got a separate graph of
+    /// its own next to its pointer (#184).
+    #[test]
+    fn daemon_reindex_keeps_every_root_of_a_shared_graph() {
+        let (api, web) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(
+            api.path().join("a.ts"),
+            "export function apiFn() { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            web.path().join("b.ts"),
+            "export function webFn() { return 2; }\n",
+        )
+        .unwrap();
+        let roots = [
+            api.path().canonicalize().unwrap(),
+            web.path().canonicalize().unwrap(),
+        ];
+        index_project(&roots, None).expect("index both");
+
+        let tags = RedbStore::open(own_db_path(&roots[0]))
+            .read_roots()
+            .unwrap();
+        let id = |root: &Path, file: &str, name: &str| {
+            let (tag, _) = tags.iter().find(|(_, p)| p == root).expect("root recorded");
+            ir::SymbolId::of(&resolve::namespace(tag, file), name)
+        };
+        let (api_fn, web_fn) = (
+            id(&roots[0], "a.ts", "apiFn"),
+            id(&roots[1], "b.ts", "webFn"),
+        );
+
+        for root in &roots {
+            let graph = daemon_build(root).expect("daemon rebuild");
+            assert!(
+                graph.get(api_fn).is_some(),
+                "rebuild of {} lost apiFn",
+                root.display()
+            );
+            assert!(
+                graph.get(web_fn).is_some(),
+                "rebuild of {} lost webFn",
+                root.display()
+            );
+        }
+        let shared = RedbStore::open(own_db_path(&roots[0])).load().unwrap();
+        assert!(
+            shared.get(web_fn).is_some(),
+            "the shared graph on disk lost the web root"
+        );
+        assert!(
+            !own_db_path(&roots[1]).exists(),
+            "the secondary root got a graph of its own"
         );
     }
 
