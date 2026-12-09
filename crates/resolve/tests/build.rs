@@ -2450,3 +2450,53 @@ fn a_file_that_is_not_utf8_does_not_abort_the_index() {
         "the non-UTF-8 file itself is still parsed"
     );
 }
+
+/// A default import names no symbol, and the resolver bound one only when the file
+/// exported exactly one name: `export type TimeoutOptions` beside `export default
+/// function timeout` left calls through `import timeout from '../utils/timeout.js'`
+/// with no edge at all (#174, sindresorhus/ky).
+#[test]
+fn default_imported_function_gets_import_and_call_edges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("source/utils")).unwrap();
+    std::fs::create_dir_all(root.join("source/core")).unwrap();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    write(
+        "source/utils/timeout.ts",
+        "export type TimeoutOptions = { timeout: number };\n\n\
+         export default async function timeout(ms: number, options: TimeoutOptions) {\n  return ms;\n}\n",
+    );
+    write(
+        "source/utils/later.ts",
+        "export function helper() { return 0; }\n\
+         export default function later(ms: number) {\n  return ms + helper();\n}\n",
+    );
+    write(
+        "source/utils/named.ts",
+        "export const unit = 1;\nfunction named(ms: number) {\n  return ms * unit;\n}\nexport default named;\n",
+    );
+    write(
+        "source/core/Ky.ts",
+        "import timeout from '../utils/timeout.js';\nimport later from '../utils/later';\n\
+         import named from '../utils/named.js';\n\n\
+         export class Ky {\n  async run() {\n    await timeout(1, { timeout: 2 });\n    return later(named(2));\n  }\n}\n",
+    );
+
+    let r = resolve::build(root).unwrap();
+    let ky = SymbolId::module("source/core/Ky.ts");
+    let run = SymbolId::of("source/core/Ky.ts", "Ky.run");
+    for name in ["timeout", "later", "named"] {
+        let target = SymbolId::of(&format!("source/utils/{name}.ts"), name);
+        let has = |kind: EdgeKind, src: SymbolId| {
+            r.edges
+                .iter()
+                .any(|e| e.kind == kind && e.src == src && e.dst == target)
+        };
+        assert!(has(EdgeKind::Imports, ky), "no Imports edge to {name}");
+        assert!(
+            has(EdgeKind::Calls, run),
+            "no Calls edge from Ky.run to {name}"
+        );
+    }
+}

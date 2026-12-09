@@ -437,6 +437,8 @@ struct DefIndex {
     file_defs: HashMap<PathBuf, HashMap<String, Vec<SymbolId>>>,
     /// file → exported symbols (for the single-default-export heuristic)
     file_exports: HashMap<PathBuf, Vec<SymbolId>>,
+    /// file → the definition its adapter marked as the default export
+    file_default: HashMap<PathBuf, SymbolId>,
     /// (package directory, exported name) → symbols. A Go package is a directory of
     /// files sharing one namespace, so a `config.Foo()` call resolves against every
     /// file in `internal/config/`, not one. Keyed by the file's parent dir. See #85.
@@ -524,6 +526,9 @@ fn index_defs(
                 }
             }
             by_name.entry(d.name.clone()).or_default().push(d.id);
+            if d.is_default_export {
+                idx.file_default.insert(f.canonical.clone(), d.id);
+            }
             if d.is_exported {
                 idx.export_table
                     .insert((f.canonical.clone(), d.name.clone()), d.id);
@@ -717,6 +722,7 @@ fn external_node(id: SymbolId, name: &str, qualified_name: &str, dep: &str) -> N
         },
         extra_spans: Vec::new(),
         is_exported: false,
+        is_default_export: false,
         is_test: false,
         risk: ir::RiskScores::default(),
         doc: None,
@@ -1580,6 +1586,7 @@ fn module_node(module_path: &str) -> Node {
         },
         extra_spans: Vec::new(),
         is_exported: false,
+        is_default_export: false,
         is_test: false,
         risk: ir::RiskScores::default(),
         doc: None,
@@ -1639,6 +1646,10 @@ fn default_members(idx: &DefIndex, root: usize, file: &Path, name: &str) -> Vec<
 }
 
 fn default_export(idx: &DefIndex, target: &Path) -> Option<SymbolId> {
+    if let Some(id) = idx.file_default.get(target) {
+        return Some(*id);
+    }
+    // an adapter that marks nothing: a file exporting one name can only mean that one
     match idx.file_exports.get(target) {
         Some(v) if v.len() == 1 => Some(v[0]),
         _ => None,

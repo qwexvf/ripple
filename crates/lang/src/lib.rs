@@ -210,6 +210,12 @@ pub trait LanguageAdapter: Send + Sync {
         self.is_exported(def, src)
     }
 
+    /// Is `def` (named `name`) its module's default export, the one a default
+    /// import (`import x from "./m"`) binds to? Default: no.
+    fn is_default_export(&self, _def: tree_sitter::Node, _name: &str, _src: &[u8]) -> bool {
+        false
+    }
+
     /// Is a definition exported/public? Language-specific (TS `export`, Elixir
     /// `def` vs `defp`, Go capitalization, …). Default: not exported.
     fn is_exported(&self, _def: tree_sitter::Node, _src: &[u8]) -> bool {
@@ -436,7 +442,7 @@ pub fn registry() -> Vec<Box<dyn LanguageAdapter>> {
 /// `embedded_regions`, `extract_cross`, `qualified_name`, `test_scopes`, etc. Query
 /// sources and grammar changes are caught automatically by `registry_fingerprint`;
 /// this is the escape hatch for the Rust that isn't a query string. See #71.
-const EXTRACT_LOGIC_VERSION: u32 = 3;
+const EXTRACT_LOGIC_VERSION: u32 = 4;
 
 /// A fingerprint of every adapter's extraction *inputs*: the `.scm` query sources,
 /// the grammar identity, and `EXTRACT_LOGIC_VERSION`.

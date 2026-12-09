@@ -138,6 +138,13 @@ pub struct Node {
     #[serde(default)]
     pub extra_spans: Vec<Span>,
     pub is_exported: bool,
+    /// Is this its module's default export (`export default function f`)?
+    ///
+    /// A default import names no symbol, so without this the resolver could only
+    /// bind one when the file exported a single name, and a file that also exported
+    /// a type got no edge at all (#174).
+    #[serde(default)]
+    pub is_default_export: bool,
     /// Does this symbol live on the test side — in a test file, or inside an
     /// in-file test scope (Rust's `#[cfg(test)] mod tests`)?
     ///
