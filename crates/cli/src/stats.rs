@@ -75,6 +75,7 @@ const RIPPLE_QUERIES: &[&str] = &[
     "search",
     "review_focus",
     "explain_edge",
+    "dangling",
 ];
 const CODE_EXTS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "ex", "exs", "heex", "go", "py", "rb", "php",
