@@ -1100,15 +1100,33 @@ fn lookup_note(query: &str, nodes: &[&ir::Node], how: store::Match) -> Option<St
     match how {
         store::Match::Exact if nodes.len() > 1 => {
             let files: HashSet<&str> = nodes.iter().map(|n| n.module_path.as_str()).collect();
-            let shown: Vec<&str> = nodes
+            // `--in-file` cannot split a file holding two of them; their qualified
+            // names can, since a file never holds two symbols with the same one
+            let crowded = files.len() < nodes.len();
+            let shown: Vec<String> = nodes
                 .iter()
                 .take(SHOWN)
-                .map(|n| n.module_path.as_str())
+                .map(|n| {
+                    if crowded {
+                        format!(
+                            "{} ({}:{})",
+                            n.qualified_name, n.module_path, n.span.start_line
+                        )
+                    } else {
+                        n.module_path.clone()
+                    }
+                })
                 .collect();
+            let advice = match (files.len(), crowded) {
+                (1, _) => "a qualified name",
+                (_, true) => "--in-file or a qualified name",
+                _ => "--in-file",
+            };
             Some(format!(
-                "'{query}' matches {} symbols in {} files ({}{}); answering about all of them — narrow with --in-file",
+                "'{query}' matches {} symbols in {} file{} ({}{}); answering about all of them — narrow with {advice}",
                 nodes.len(),
                 files.len(),
+                if files.len() == 1 { "" } else { "s" },
                 shown.join(", "),
                 if nodes.len() > shown.len() { ", …" } else { "" },
             ))
@@ -4576,6 +4594,37 @@ mod tests {
         // a looser rule still says which rule fired
         let loose = lookup_note("run", &[&a], store::Match::Substring).expect("loose");
         assert!(loose.contains("substring"), "{loose}");
+    }
+
+    /// Two methods sharing a name in one file cannot be told apart by `--in-file`,
+    /// and the note sent the user there anyway (#170). Their qualified names can.
+    #[test]
+    fn same_named_methods_in_one_file_are_told_apart_by_qualified_name() {
+        let file = "crates/searcher/src/line_buffer.rs";
+        let mut reader = named("fill", file);
+        reader.qualified_name = "LineBufferReader::fill".to_owned();
+        reader.span.start_line = 256;
+        let mut buffer = named("fill", file);
+        buffer.qualified_name = "LineBuffer::fill".to_owned();
+        buffer.span.start_line = 406;
+
+        let note =
+            lookup_note("fill", &[&reader, &buffer], store::Match::Exact).expect("ambiguous");
+        assert!(note.contains("matches 2 symbols in 1 file "), "{note}");
+        assert!(
+            note.contains("LineBufferReader::fill (crates/searcher/src/line_buffer.rs:256)"),
+            "{note}"
+        );
+        assert!(note.contains("LineBuffer::fill ("), "{note}");
+        assert!(note.ends_with("narrow with a qualified name"), "{note}");
+
+        let other = named("fill", "b.rs");
+        let note = lookup_note("fill", &[&reader, &buffer, &other], store::Match::Exact)
+            .expect("ambiguous");
+        assert!(
+            note.ends_with("narrow with --in-file or a qualified name"),
+            "{note}"
+        );
     }
 
     /// The CLI and the MCP tool answer the same question and must not drift: the
