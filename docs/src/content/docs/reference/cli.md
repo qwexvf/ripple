@@ -208,7 +208,14 @@ Each row says how the tests reach the symbol: `tests` is `direct` (a test exerci
 `none` is flagged `untested`: most tests reach code through a public entry point, and "no
 direct test" is not "untested". `tests_to_run` lists every test that reaches any changed
 symbol, nearest first, with `shown` and `total`. `impact` carries the same list for the
-symbol you asked about, and the human output ends with it. A base git cannot resolve is an error naming
+symbol you asked about, and the human output ends with it.
+
+`missing_cochange` lists files that usually change with one the diff touches and are absent
+this time, strongest coupling first, as `{shown, total, files}`. Each entry names the
+changed file that predicts it (`partner`), the pair's coupling `score`, and the counts
+behind it: `together` of the partner's `partner_commits` commits also touched the absent
+file (`module_commits` is that file's own count). The counts come from the overlay cache
+`index` writes; a count that cannot be read is `null`. A base git cannot resolve is an error naming
 it, never an empty review: a typo used to print "no changes to review" and exit 0.
 
 ## `ripple neighbors <symbol>`

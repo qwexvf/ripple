@@ -76,6 +76,12 @@ struct RawMetrics {
 pub struct GitOverlay {
     pub file_risk: HashMap<String, RiskScores>,
     pub cochange: Vec<(String, String, f32)>,
+    /// Commits that touched each file in the mining window. With a pair's score
+    /// (shared / the smaller of the two counts) it recovers how often the pair
+    /// moved together, which is what a reader needs to judge a missing co-change
+    /// (#193).
+    #[serde(default)]
+    pub commits: HashMap<String, u32>,
 }
 
 /// Mine `root`'s git history. Returns an empty overlay if there's no repo.
@@ -191,7 +197,10 @@ pub fn mine_cached(root: &Path) -> GitOverlay {
     let cache = root.join(".ripple").join("overlay.json");
     if let Ok(bytes) = std::fs::read(&cache) {
         if let Ok(cached) = serde_json::from_slice::<CachedOverlay>(&bytes) {
-            if cached.head == head {
+            // a cache written before `commits` existed has pairs and no counts;
+            // mining again is cheaper than reporting co-changes without them
+            let complete = cached.overlay.cochange.is_empty() || !cached.overlay.commits.is_empty();
+            if cached.head == head && complete {
                 return cached.overlay;
             }
         }
@@ -736,10 +745,12 @@ fn finalize(
     }
     // deterministic order (pair_shared is a HashMap)
     cochange.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let commits = raw.iter().map(|(p, m)| (p.clone(), m.commits)).collect();
 
     GitOverlay {
         file_risk,
         cochange,
+        commits,
     }
 }
 

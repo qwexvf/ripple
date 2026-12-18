@@ -8,7 +8,7 @@
 //! [`symbol_fields`].
 
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use store::{Dir, InMemoryGraph};
 
 /// The fields every row that names a symbol carries: which one (`symbol`,
@@ -378,4 +378,45 @@ pub(crate) fn with_stale(mut doc: Value, stale: Vec<String>) -> Value {
         m.insert("stale".into(), json!(stale));
     }
     doc
+}
+
+/// How many missing co-changes an answer shows before it reports a cut.
+const MISSING_SHOWN: usize = 10;
+
+/// `(together, of)` for a missing co-change: how many of the partner's commits
+/// also touched the absent file. The pair's score is shared commits over the
+/// smaller file's count, so the shared count is recoverable from it. `None`
+/// when either file's count is unknown.
+pub(crate) fn cochange_counts(
+    m: &query::MissingCoChange,
+    commits: &HashMap<String, u32>,
+) -> Option<(u32, u32)> {
+    let partner = *commits.get(&m.partner)?;
+    let absent = *commits.get(&m.node.module_path)?;
+    let together = (m.score * partner.min(absent) as f32).round() as u32;
+    Some((together, partner))
+}
+
+/// Files that usually move with the diff and did not, strongest first, each
+/// with the changed file that predicts it and the counts behind the claim (#193).
+pub(crate) fn missing_cochange(
+    missing: &[query::MissingCoChange],
+    commits: &HashMap<String, u32>,
+) -> Value {
+    let rows: Vec<Value> = missing
+        .iter()
+        .take(MISSING_SHOWN)
+        .map(|m| {
+            let counts = cochange_counts(m, commits);
+            json!({
+                "module": m.node.module_path,
+                "partner": m.partner,
+                "score": m.score,
+                "together": counts.map(|c| c.0),
+                "partner_commits": counts.map(|c| c.1),
+                "module_commits": commits.get(&m.node.module_path),
+            })
+        })
+        .collect();
+    json!({ "shown": rows.len(), "total": missing.len(), "files": rows })
 }

@@ -359,14 +359,30 @@ pub struct FocusItem {
     pub nearest_test: Option<TestHit>,
 }
 
+/// A file that usually changes with one the diff touches, but not this time.
+///
+/// A bare path gave the reader nothing to judge it by, and 41 of them were
+/// skipped as a block (#193). The partner and the score say which change
+/// predicts it and how strongly.
+#[derive(Clone)]
+pub struct MissingCoChange {
+    /// The absent file's module node.
+    pub node: Node,
+    /// The changed file it is most strongly coupled to.
+    pub partner: String,
+    /// That pair's coupling score: shared commits over the smaller file's count.
+    pub score: f32,
+}
+
 pub struct ReviewResult {
     pub focus: Vec<FocusItem>,
     /// how many symbols the diff touched before `budget` truncated `focus`. A
     /// caller that doesn't say so reads as "the diff touched this many" (#41).
     pub total: usize,
     /// files that historically co-change with a changed file but are absent here
-    /// (CodeScene's "absence of expected change" bug smell)
-    pub missing_cochange: Vec<Node>,
+    /// (CodeScene's "absence of expected change" bug smell), strongest coupling
+    /// first
+    pub missing_cochange: Vec<MissingCoChange>,
     /// changed symbols no test reaches. A symbol tested only through its callers
     /// is not here: "no direct test" read as "untested" when nearly every test
     /// reaches code through a public entry point (#192).
@@ -615,25 +631,48 @@ pub fn review_focus(
     let total = focus.len();
     focus.truncate(budget);
 
-    // missing co-change: files co-changing with a changed file but not in the diff
-    let mut missing = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    // missing co-change: files co-changing with a changed file but not in the
+    // diff, each credited to the changed file it is most strongly coupled to
+    let mut strongest: HashMap<SymbolId, MissingCoChange> = HashMap::new();
     let in_diff = |p: &str| changed.contains_key(p) || deleted.contains_key(p);
-    for path in changed.keys().chain(deleted.keys()) {
+    let mut paths: Vec<&String> = changed.keys().chain(deleted.keys()).collect();
+    paths.sort();
+    paths.dedup();
+    for path in paths {
         let module = SymbolId::module(path);
         for e in graph.out_edges(module) {
-            if e.kind == EdgeKind::ChangesWith && e.confidence >= 0.5 {
-                if let Some(n) = graph.get(e.dst) {
-                    if !in_diff(&n.module_path) && seen.insert(e.dst) {
-                        missing.push(n.clone());
-                    }
-                }
+            if e.kind != EdgeKind::ChangesWith || e.confidence < 0.5 {
+                continue;
+            }
+            let Some(n) = graph.get(e.dst) else {
+                continue;
+            };
+            if in_diff(&n.module_path) {
+                continue;
+            }
+            let stronger = strongest
+                .get(&e.dst)
+                .is_none_or(|have| e.confidence > have.score);
+            if stronger {
+                strongest.insert(
+                    e.dst,
+                    MissingCoChange {
+                        node: n.clone(),
+                        partner: path.clone(),
+                        score: e.confidence,
+                    },
+                );
             }
         }
     }
+    let mut missing: Vec<MissingCoChange> = strongest.into_values().collect();
 
     // deterministic order (both built from HashMap iteration)
-    missing.sort_by(|a, b| a.module_path.cmp(&b.module_path));
+    missing.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(a.node.module_path.cmp(&b.node.module_path))
+    });
     untested.sort_by_key(|n| n.id.0);
 
     ReviewResult {
@@ -1433,6 +1472,48 @@ mod tests {
             run,
             vec![("builds_a_graph", 1)],
             "deduplicated at its nearest"
+        );
+    }
+
+    /// A missing co-change names the changed file that predicts it and the
+    /// pair's score, strongest first; a bare path gave nothing to judge (#193).
+    #[test]
+    fn a_missing_cochange_names_its_partner_and_score() {
+        let module = |path: &str| {
+            let mut n = node(path, path);
+            n.id = SymbolId::module(path);
+            n.kind = NodeKind::Module;
+            n
+        };
+        let (a, b, weak, strong) = (
+            module("a.rs"),
+            module("b.rs"),
+            module("weak.rs"),
+            module("strong.rs"),
+        );
+        let graph = InMemoryGraph::from_parts(
+            vec![a.clone(), b.clone(), weak.clone(), strong.clone()],
+            vec![
+                edge(&a, &weak, EdgeKind::ChangesWith, 0.6),
+                edge(&b, &weak, EdgeKind::ChangesWith, 0.8),
+                edge(&a, &strong, EdgeKind::ChangesWith, 0.9),
+                edge(&a, &b, EdgeKind::ChangesWith, 0.9),
+            ],
+        );
+        let changed = HashMap::from([
+            ("a.rs".to_owned(), vec![(1, 1)]),
+            ("b.rs".to_owned(), vec![(1, 1)]),
+        ]);
+        let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
+        let got: Vec<(&str, &str, f32)> = r
+            .missing_cochange
+            .iter()
+            .map(|m| (m.node.module_path.as_str(), m.partner.as_str(), m.score))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("strong.rs", "a.rs", 0.9), ("weak.rs", "b.rs", 0.8)],
+            "b.rs is in the diff, so it is not missing"
         );
     }
 
