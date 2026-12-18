@@ -261,6 +261,9 @@ second kind is how a deleted function's callers show up: their imports in untouc
 name something that is gone. Use `--sync` on uncommitted work, or the records describe the
 last index.
 
+Both carry `known`. It is `false` when the index was written by a ripple that kept neither
+record, and then an empty list means nothing was checked; run `ripple index` once.
+
 ## `ripple neighbors <symbol>`
 
 One hop, unranked. `--in` for callers and importers, `--out` for callees and imports;
@@ -341,7 +344,9 @@ nothing declares, a publish to a topic nothing handles), each with the symbol ma
 field through the schema, so their misses stay a count in the `index` summary.
 
 `--budget` caps the rows of each list (default 50); `--json` gives
-`{shown, total, dangling, unserved: {shown, total, calls}}`. `index` prints both counts.
+`{shown, total, known, dangling, unserved: {shown, total, known, calls}}`. `known: false`
+means the index predates these records, and the command says so instead of reporting none.
+`index` prints both counts.
 
 ## `ripple parse <file>`
 

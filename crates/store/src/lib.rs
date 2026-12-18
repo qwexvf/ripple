@@ -272,22 +272,23 @@ fn put_records<T: Serialize>(
     Ok(())
 }
 
-/// Every row of a record table; absent (an index older than the table) reads as
-/// none, and a row an older schema wrote is skipped.
+/// Every row of a record table, or `None` when an index older than the table
+/// wrote this file. A row an older schema wrote is skipped.
 fn read_records<T: serde::de::DeserializeOwned>(
     rtx: &redb::ReadTransaction,
     table: TableDefinition<'static, u64, &'static [u8]>,
-) -> Result<Vec<T>> {
+) -> Result<Option<Vec<T>>> {
+    let Ok(t) = rtx.open_table(table) else {
+        return Ok(None);
+    };
     let mut out = Vec::new();
-    if let Ok(t) = rtx.open_table(table) {
-        for row in t.iter()? {
-            let (_k, v) = row?;
-            if let Ok(r) = serde_json::from_slice::<T>(v.value()) {
-                out.push(r);
-            }
+    for row in t.iter()? {
+        let (_k, v) = row?;
+        if let Ok(r) = serde_json::from_slice::<T>(v.value()) {
+            out.push(r);
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn put_roots(wtx: &redb::WriteTransaction, roots: &[(String, PathBuf)]) -> Result<()> {
@@ -470,8 +471,11 @@ impl GraphStore for RedbStore {
             }
         }
         let mut graph = InMemoryGraph::from_parts(nodes, edges);
-        graph.set_dangling(read_records(&rtx, DANGLING)?);
-        graph.set_unserved(read_records(&rtx, UNSERVED)?);
+        let dangling = read_records(&rtx, DANGLING)?;
+        let unserved = read_records(&rtx, UNSERVED)?;
+        graph.set_unresolved_recorded(dangling.is_some() && unserved.is_some());
+        graph.set_dangling(dangling.unwrap_or_default());
+        graph.set_unserved(unserved.unwrap_or_default());
         Ok(graph)
     }
 }
@@ -543,6 +547,7 @@ pub struct InMemoryGraph {
     inc: HashMap<SymbolId, Vec<Edge>>,
     dangling: Vec<Dangling>,
     unserved: Vec<Unserved>,
+    unresolved_recorded: bool,
 }
 
 impl InMemoryGraph {
@@ -563,6 +568,7 @@ impl InMemoryGraph {
             inc,
             dangling: Vec::new(),
             unserved: Vec::new(),
+            unresolved_recorded: true,
         }
     }
 
@@ -584,6 +590,20 @@ impl InMemoryGraph {
     /// Attach the unserved-call records cross-service linking produced.
     pub fn set_unserved(&mut self, unserved: Vec<Unserved>) {
         self.unserved = unserved;
+    }
+
+    /// Whether the dangling and unserved lists were computed for this graph.
+    /// False for an index written before those records existed: its empty lists
+    /// mean "never looked", and a caller that read them as "none" would clear a
+    /// diff that removed a name half the repo still imports.
+    pub fn unresolved_recorded(&self) -> bool {
+        self.unresolved_recorded
+    }
+
+    /// Mark whether the unresolved records were computed; see
+    /// [`Self::unresolved_recorded`].
+    pub fn set_unresolved_recorded(&mut self, recorded: bool) {
+        self.unresolved_recorded = recorded;
     }
 
     pub fn node_count(&self) -> usize {

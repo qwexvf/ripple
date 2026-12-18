@@ -442,7 +442,13 @@ pub(crate) fn dangling(graph: &InMemoryGraph, records: &[&ir::Dangling], limit: 
         .take(limit)
         .map(|d| dangling_row(graph, d))
         .collect();
-    json!({ "shown": rows.len(), "total": records.len(), "dangling": rows })
+    // without `known` an old index's empty list reads as "nothing dangles"
+    json!({
+        "shown": rows.len(),
+        "total": records.len(),
+        "known": graph.unresolved_recorded(),
+        "dangling": rows,
+    })
 }
 
 /// Cross-service calls no indexed provider serves, cut to `limit` (#197).
@@ -460,7 +466,12 @@ pub(crate) fn unserved(graph: &InMemoryGraph, records: &[ir::Unserved], limit: u
             })
         })
         .collect();
-    json!({ "shown": rows.len(), "total": records.len(), "calls": rows })
+    json!({
+        "shown": rows.len(),
+        "total": records.len(),
+        "known": graph.unresolved_recorded(),
+        "calls": rows,
+    })
 }
 
 /// Every dangling reference in the graph, most certain first.

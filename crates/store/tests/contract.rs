@@ -324,5 +324,23 @@ fn dangling_records_round_trip_and_are_replaced_by_the_next_index() {
         "a fixed import must not linger from the previous index"
     );
     assert!(store.load().unwrap().unserved().is_empty());
+    assert!(
+        store.load().unwrap().unresolved_recorded(),
+        "an empty list from a current index is a real none"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn an_index_without_record_tables_says_it_never_looked() {
+    let path = tmp("unrecorded");
+    let _ = std::fs::remove_file(&path);
+    let mut store = RedbStore::open(&path);
+    let holder = node("a.ts", "main", NodeKind::Function);
+    // what an index written before #195 holds: nodes and edges, no record tables
+    store.write(std::slice::from_ref(&holder), &[]).unwrap();
+    let loaded = store.load().unwrap();
+    assert!(loaded.dangling().is_empty());
+    assert!(!loaded.unresolved_recorded());
     let _ = std::fs::remove_file(&path);
 }

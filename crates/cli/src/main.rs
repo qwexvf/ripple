@@ -1812,6 +1812,7 @@ fn verify_upgrade(
     let mut upgraded = InMemoryGraph::from_parts(nodes, outcome.edges);
     upgraded.set_dangling(graph.dangling().to_vec());
     upgraded.set_unserved(graph.unserved().to_vec());
+    upgraded.set_unresolved_recorded(graph.unresolved_recorded());
     Ok(upgraded)
 }
 
@@ -3808,6 +3809,9 @@ fn cmd_review(args: &[String]) -> Result<()> {
                 println!("{}", dangling_line(&graph, d));
             }
         }
+        if !graph.unresolved_recorded() {
+            println!("\n{UNRESOLVED_UNKNOWN}");
+        }
         if !r.missing_cochange.is_empty() {
             let commits = commit_counts(&root, &tag);
             let shown = r.missing_cochange.len().min(8);
@@ -3861,6 +3865,11 @@ fn print_unserved(graph: &InMemoryGraph, calls: &[ir::Unserved], budget: usize) 
     println!();
 }
 
+/// Said instead of "none" when the graph was indexed before dangling and
+/// unserved records existed.
+const UNRESOLVED_UNKNOWN: &str =
+    "this index predates dangling and unserved records: run `ripple index` to compute them";
+
 /// `ripple dangling`: every reference to a name its in-repo target does not
 /// define, most certain first (#195), after the cross-service calls nothing
 /// serves (#197).
@@ -3878,6 +3887,10 @@ fn cmd_dangling(args: &[String]) -> Result<()> {
         doc["unserved"] = payload::unserved(&graph, graph.unserved(), budget);
         let doc = json_answer(&store, doc, false);
         println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
+    if !graph.unresolved_recorded() {
+        println!("{UNRESOLVED_UNKNOWN}");
         return Ok(());
     }
     print_unserved(&graph, graph.unserved(), budget);
