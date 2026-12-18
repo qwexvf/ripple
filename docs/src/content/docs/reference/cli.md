@@ -86,10 +86,11 @@ When a cross-service boundary is involved, the summary also reports what did *no
 match:
 
 ```
-cross-service: 2599 consumer selection(s) matched no provider, 467 provider key(s) nothing consumes
+cross-service: 23 consumer selection(s) matched no provider (22 GraphQL field(s); `ripple dangling` lists the other 1 call(s)), 6 provider key(s) nothing consumes
 ```
 
-Neither number is a defect count — a selection on a scalar field has no resolver to
+GraphQL misses are fields matched through the schema and stay a count; the rest are
+calls with a site, which `ripple dangling` lists. Neither number is a defect count — a selection on a scalar field has no resolver to
 find, and a schema field nothing calls is ordinary. They are there because the
 alternative is silence: 11 GraphQL operations were once lost to a codegen casing
 convention, and the edge count alone could not say so.
@@ -236,6 +237,14 @@ without one), parsed with the same extractor:
   new one. A count syntax cannot tell (a spread argument) is never reported.
 - `calls_changed`: names each surviving symbol calls now and did not before (`gained`),
   and the reverse (`lost`).
+- `removed_routes`: provider keys (HTTP and RPC routes, pub/sub topics, tables) a touched
+  file declared at the base and no longer does, with the `consumers` that still call them
+  and that nothing else serves. Consumers in every indexed repository count, which is what
+  indexing a frontend and its API together is for.
+- `new_unserved`: consumer calls the diff added that no indexed provider serves.
+
+GraphQL fields are not in either list: their consumers are operations matched through
+the schema, not keys.
 
 Parameter lists are read from the grammar's `parameters` field, so a language whose
 grammar has none (Elixir) has no signature to compare. The human output prints the
@@ -243,11 +252,17 @@ referenced deletions and the arity mismatches first. If a base cannot be read or
 the comparison is skipped with a warning on stderr and `base_diff` is `null`; the rest of
 the review still answers.
 
+`unserved` lists the cross-service calls in the touched files that no indexed provider
+serves, as the graph last saw them (see `ripple dangling`).
+
 `dangling` lists references to names their in-repo target does not define (see
 `ripple dangling`) whose file is in the diff, or whose import names a file in the diff. The
 second kind is how a deleted function's callers show up: their imports in untouched files now
 name something that is gone. Use `--sync` on uncommitted work, or the records describe the
 last index.
+
+Both carry `known`. It is `false` when the index was written by a ripple that kept neither
+record, and then an empty list means nothing was checked; run `ripple index` once.
 
 ## `ripple neighbors <symbol>`
 
@@ -323,8 +338,15 @@ sure resolution is that the name is missing rather than reached a way it does no
 may carry the name), 0.5 for a language whose package search stands in for unmodelled
 re-exports (Rust's `pub use`), and 0.8 for a member on a namespace import. A name the target
 defines without exporting is not reported, nor a file that exports nothing ripple can see.
-`--budget` caps the rows (default 50); `--json` gives `{shown, total, dangling}`. `index`
-prints the count.
+It first lists the cross-service calls no indexed provider serves (a fetch of a route
+nothing declares, a publish to a topic nothing handles), each with the symbol making it.
+`index` used to print only how many there were. GraphQL operations are matched field by
+field through the schema, so their misses stay a count in the `index` summary.
+
+`--budget` caps the rows of each list (default 50); `--json` gives
+`{shown, total, known, dangling, unserved: {shown, total, known, calls}}`. `known: false`
+means the index predates these records, and the command says so instead of reporting none.
+`index` prints both counts.
 
 ## `ripple parse <file>`
 

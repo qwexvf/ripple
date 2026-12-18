@@ -1517,6 +1517,21 @@ fn a_typescript_fetch_reaches_the_route_it_calls() {
         r.unmatched_consumers >= 1,
         "the undeclared path should be reported"
     );
+    // and recorded where it is, so a query can name the call and not only count it
+    let lost = SymbolId::of("web/src/client.ts", "unmatched");
+    assert!(
+        r.unserved.iter().any(|u| u.src == lost
+            && u.module_path == "web/src/client.ts"
+            && u.key.to_string().ends_with("/api/v1/nothing-declares-this")),
+        "the undeclared call is kept with its caller: {:?}",
+        r.unserved
+    );
+    assert!(
+        !r.unserved
+            .iter()
+            .any(|u| u.src == SymbolId::of("web/src/client.ts", "loadUser")),
+        "a served call is not unserved"
+    );
 
     // a file-based route declares its own path in source, and the file serves it:
     // the same matcher links it with no linker change (#52)

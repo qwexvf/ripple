@@ -5,7 +5,7 @@
 use ir::{Edge, EdgeKind, Node, NodeKind, Span, SymbolId};
 use parse::{CachedFile, FileExtract};
 use std::path::PathBuf;
-use store::{Dir, GraphStore, RedbStore};
+use store::{Dir, GraphStore, RedbStore, Unresolved};
 
 fn span() -> Span {
     Span {
@@ -108,7 +108,13 @@ fn run_contract(store: &mut dyn GraphStore) {
     };
     let roots2 = vec![("solo".to_owned(), PathBuf::from("/proj"))];
     store
-        .write_index(&[caller, callee], &[], &[], &[cf2], &roots2)
+        .write_index(
+            &[caller, callee],
+            &[],
+            Unresolved::default(),
+            &[cf2],
+            &roots2,
+        )
         .unwrap();
     let graph = store.load().unwrap();
     assert_eq!(graph.node_count(), 2);
@@ -254,8 +260,9 @@ fn owner_dot_member_finds_a_member_inside_its_owner() {
     }
 }
 
-/// Dangling records ride with the graph they were resolved from: `load` hands them
-/// back, and the next index replaces them rather than adding to them (#195).
+/// Unresolved records ride with the graph they were resolved from: `load` hands
+/// them back, and the next index replaces them rather than adding to them
+/// (#195, #197).
 #[test]
 fn dangling_records_round_trip_and_are_replaced_by_the_next_index() {
     let path = tmp("dangling");
@@ -271,20 +278,69 @@ fn dangling_records_round_trip_and_are_replaced_by_the_next_index() {
         site: span(),
         confidence: 0.9,
     };
+    let unserved = ir::Unserved {
+        src: holder.id,
+        module_path: "a.ts".to_owned(),
+        key: ir::RouteKey {
+            transport: ir::Transport::Http,
+            method: Some("GET".to_owned()),
+            path: vec![ir::Segment::Literal("users".to_owned()), ir::Segment::Param],
+        },
+        line: 3,
+    };
     store
-        .write_index(std::slice::from_ref(&holder), &[], &[record], &[], &[])
+        .write_index(
+            std::slice::from_ref(&holder),
+            &[],
+            Unresolved {
+                dangling: &[record],
+                unserved: &[unserved],
+            },
+            &[],
+            &[],
+        )
         .unwrap();
     let loaded = store.load().unwrap();
     assert_eq!(loaded.dangling().len(), 1);
     assert_eq!(loaded.dangling()[0].name, "gone");
     assert_eq!(loaded.dangling()[0].src, holder.id);
+    assert_eq!(loaded.unserved().len(), 1);
+    assert_eq!(
+        loaded.unserved()[0].key.to_string(),
+        "Http GET /users/:param"
+    );
 
     store
-        .write_index(std::slice::from_ref(&holder), &[], &[], &[], &[])
+        .write_index(
+            std::slice::from_ref(&holder),
+            &[],
+            Unresolved::default(),
+            &[],
+            &[],
+        )
         .unwrap();
     assert!(
         store.load().unwrap().dangling().is_empty(),
         "a fixed import must not linger from the previous index"
     );
+    assert!(store.load().unwrap().unserved().is_empty());
+    assert!(
+        store.load().unwrap().unresolved_recorded(),
+        "an empty list from a current index is a real none"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn an_index_without_record_tables_says_it_never_looked() {
+    let path = tmp("unrecorded");
+    let _ = std::fs::remove_file(&path);
+    let mut store = RedbStore::open(&path);
+    let holder = node("a.ts", "main", NodeKind::Function);
+    // what an index written before #195 holds: nodes and edges, no record tables
+    store.write(std::slice::from_ref(&holder), &[]).unwrap();
+    let loaded = store.load().unwrap();
+    assert!(loaded.dangling().is_empty());
+    assert!(!loaded.unresolved_recorded());
     let _ = std::fs::remove_file(&path);
 }

@@ -460,3 +460,122 @@ fn review_compares_each_touched_file_with_its_base() {
         "a two-argument call no longer fits: {based}"
     );
 }
+
+/// The index summary says how much of its unmatched count `ripple dangling`
+/// lists. One total over a list that held a fraction of it read as a list cut
+/// short: ripple's own tree reported 23 and listed 1, the rest GraphQL fields.
+#[test]
+fn index_summary_says_how_many_unmatched_calls_dangling_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("client.ts"),
+        "export async function ghost() {\n  return fetch(\"/api/ghost\");\n}\n",
+    )
+    .unwrap();
+    let out = ripple(&["index", tmp.path().to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(
+            "1 consumer selection(s) matched no provider (`ripple dangling` lists the 1 call(s))"
+        ),
+        "{text}"
+    );
+}
+
+/// A route the diff removes while another file still calls it, and a call the
+/// diff adds that nothing serves, are the cross-service breaks no language server
+/// sees (#197). Both come from comparing provider and consumer keys with the base.
+#[test]
+fn review_names_removed_routes_still_called_and_new_unserved_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-C", root, "-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("run git")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let routes = tmp.path().join("src/routes/auth");
+    std::fs::create_dir_all(&routes).unwrap();
+    std::fs::write(
+        routes.join("session.ts"),
+        "import { createFileRoute } from \"@tanstack/react-router\";\n\n\
+         export const Route = createFileRoute(\"/auth/session\")({\n  server: {\n    handlers: {\n      \
+         GET: async () => Response.json({ ok: true }),\n    },\n  },\n});\n",
+    )
+    .unwrap();
+    let client = tmp.path().join("src/client.ts");
+    std::fs::write(
+        &client,
+        "export async function session() {\n  return fetch(\"/auth/session\");\n}\n",
+    )
+    .unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    assert!(ripple(&["index", root]).status.success());
+
+    std::fs::remove_file(routes.join("session.ts")).unwrap();
+    std::fs::write(
+        &client,
+        "export async function session() {\n  return fetch(\"/auth/session\");\n}\n\n\
+         export async function ghost() {\n  return fetch(\"/api/ghost\");\n}\n",
+    )
+    .unwrap();
+    let out = ripple(&["review", "--sync", "--json", "--root", root]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let based = &doc["base_diff"];
+
+    let removed = based["removed_routes"].as_array().unwrap();
+    let session = removed
+        .iter()
+        .find(|r| r["key"].as_str().unwrap().ends_with("/auth/session"))
+        .unwrap_or_else(|| panic!("the removed route: {based}"));
+    assert_eq!(session["module"], "src/routes/auth/session.ts");
+    assert!(
+        session["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["module"] == "src/client.ts" && c["holder"] == "session"),
+        "the call left without a server: {session}"
+    );
+
+    let fresh = based["new_unserved"].as_array().unwrap();
+    assert!(
+        fresh
+            .iter()
+            .any(|u| u["key"].as_str().unwrap().ends_with("/api/ghost")
+                && u["call"]["holder"] == "ghost"),
+        "the added call nothing serves: {based}"
+    );
+    assert!(
+        !fresh
+            .iter()
+            .any(|u| u["key"].as_str().unwrap().ends_with("/auth/session")),
+        "a call the base already made is not new: {based}"
+    );
+    assert!(
+        doc["unserved"]["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["key"].as_str().unwrap().ends_with("/api/ghost")),
+        "the synced graph records it too: {}",
+        doc["unserved"]
+    );
+}
