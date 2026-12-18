@@ -224,3 +224,32 @@ fn double_dash_ends_flags_for_free_text() {
         "--help after -- is task text"
     );
 }
+
+/// A misspelled base used to answer "no changes to review" and exit 0, the answer
+/// that tells a reviewer there is nothing to look at (#185).
+#[test]
+fn review_against_a_missing_rev_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-C", root, "-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("run git")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(tmp.path().join("a.ts"), "export function f() {}\n").unwrap();
+    git(&["add", "a.ts"]);
+    git(&["commit", "-qm", "init"]);
+    assert!(ripple(&["index", root]).status.success());
+
+    let out = ripple(&["review", "no-such-rev", "--root", root]);
+    assert!(!out.status.success(), "exited 0");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no-such-rev"), "{err}");
+    assert!(ripple(&["review", "--root", root]).status.success());
+}

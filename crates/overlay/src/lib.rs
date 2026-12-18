@@ -212,9 +212,15 @@ pub fn mine_cached(root: &Path) -> GitOverlay {
 
 /// Changed line ranges per file (index-root-relative) for a diff. `base = None`
 /// diffs the working tree against HEAD ("what you're about to commit"); otherwise
-/// against the given rev. Empty on any git error. Used by `review_focus`.
-pub fn diff_lines(root: &Path, base: Option<&str>) -> HashMap<String, Vec<(u32, u32)>> {
-    try_diff(root, base).unwrap_or_default()
+/// against the given rev. Used by `review_focus`.
+///
+/// A git failure is an error, not an empty map: a misspelled base used to read as
+/// "no changes to review", the answer that tells a reviewer to stop looking (#185).
+pub fn diff_lines(
+    root: &Path,
+    base: Option<&str>,
+) -> Result<HashMap<String, Vec<(u32, u32)>>, git2::Error> {
+    try_diff(root, base)
 }
 
 /// One held-out commit: what it touched, and whether it looks like a fix.
@@ -1194,9 +1200,19 @@ mod tests {
         std::fs::create_dir(dir.path().join("out")).unwrap();
         std::fs::write(dir.path().join("out/bundle.js"), "x\n").unwrap();
 
-        let changed = diff_lines(dir.path(), None);
+        let changed = diff_lines(dir.path(), None).unwrap();
         assert_eq!(changed.get("new.ts"), Some(&vec![(1, 2)]));
         assert!(!changed.contains_key("out/bundle.js"), "{changed:?}");
+    }
+
+    #[test]
+    fn a_base_that_does_not_exist_is_an_error_not_an_empty_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        commit(&repo, 0, &["a.ts"]);
+        let err = diff_lines(dir.path(), Some("no-such-rev")).unwrap_err();
+        assert!(err.message().contains("no-such-rev"), "{err}");
+        assert!(diff_lines(dir.path(), None).unwrap().is_empty());
     }
 
     #[test]
