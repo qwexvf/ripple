@@ -126,8 +126,11 @@ emitting one fabricated edge. `explain_edge` also returns provenance — `Extrac
 **Output is deterministic.** Rankings sort by weight, then risk, then symbol id — a total
 order, so two runs over the same graph agree and a diff of two outputs means something.
 
-**Staleness is not detected.** The graph is whatever `index` last wrote. After editing
-code, call `reindex`; nothing will warn you otherwise.
+**Staleness is reported.** Every answer carries `stale`: the files it names whose content
+changed since the graph was indexed. An empty list means checked and current. When the
+database is rewritten under a running session (a [daemon](daemon.md) re-indexing on save,
+or another `ripple index`), the next call reloads it. Without a daemon, call `reindex`
+after editing code; until then `stale` says which parts of an answer are out of date.
 
 ## What it will not tell you
 

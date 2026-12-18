@@ -848,7 +848,11 @@ fn cmd_impact(args: &[String]) -> Result<()> {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&payload::impact(&graph, &result, lookups))?
+            serde_json::to_string_pretty(&json_answer(
+                &store,
+                payload::impact(&graph, &result, lookups),
+                args.iter().any(|a| a == "--sync")
+            ))?
         );
     } else {
         let cut = result.reached.saturating_sub(hits.len());
@@ -902,7 +906,11 @@ fn cmd_locate(args: &[String]) -> Result<()> {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&locate_payload(&located, &tags, &mut sources))?
+            serde_json::to_string_pretty(&json_answer(
+                &store,
+                locate_payload(&located, &tags, &mut sources),
+                false
+            ))?
         );
         return Ok(());
     }
@@ -1086,13 +1094,7 @@ fn lookup_note(query: &str, nodes: &[&ir::Node], how: store::Match) -> Option<St
 /// one. The extract cache already stores a content hash per file, so checking the
 /// handful of files in *this* answer costs one read each and no parse (#38).
 fn warn_if_stale(store: &RedbStore, modules: &HashSet<&str>) {
-    if modules.is_empty() {
-        return;
-    }
-    let Ok(stamps) = store.read_file_stamps() else {
-        return; // the answer is worth more than a diagnostic that failed
-    };
-    let stale = stale_modules(&stamps, modules);
+    let stale = stale_files(store, modules);
     if stale.is_empty() {
         return;
     }
@@ -1109,6 +1111,32 @@ fn warn_if_stale(store: &RedbStore, modules: &HashSet<&str>) {
             String::new()
         }
     );
+}
+
+/// The files among `modules` that changed since indexing. Empty when the check
+/// itself fails: the answer is worth more than a diagnostic that failed.
+fn stale_files(store: &RedbStore, modules: &HashSet<&str>) -> Vec<String> {
+    if modules.is_empty() {
+        return Vec::new();
+    }
+    let Ok(stamps) = store.read_file_stamps() else {
+        return Vec::new();
+    };
+    stale_modules(&stamps, modules)
+}
+
+/// A JSON answer with `stale` attached: the files it names that changed since
+/// indexing. stderr is where the human warning goes, and a caller parsing
+/// stdout never sees it (#189). Under `--sync` the answer was built from the
+/// working tree, so nothing in it can be stale.
+fn json_answer(store: &RedbStore, doc: Value, synced: bool) -> Value {
+    let stale = if synced {
+        Vec::new()
+    } else {
+        let modules = payload::modules_in(&doc);
+        stale_files(store, &modules.iter().map(String::as_str).collect())
+    };
+    payload::with_stale(doc, stale)
 }
 
 /// Leave every secondary root a note saying where the shared index lives, so
@@ -1250,7 +1278,8 @@ fn cmd_path(args: &[String]) -> Result<()> {
         bail!("path wants two symbols: ripple path <from> <to>\n{USAGE}");
     };
 
-    let graph = RedbStore::open(db_path(&root)?).load()?;
+    let store = RedbStore::open(db_path(&root)?);
+    let graph = store.load()?;
     // no --in-file here: one filter over two endpoints has no unambiguous meaning
     let (starts, from_lookup) = lookup_or_bail(&graph, from, &[])?;
     let (targets, to_lookup) = lookup_or_bail(&graph, to, &[])?;
@@ -1259,6 +1288,7 @@ fn cmd_path(args: &[String]) -> Result<()> {
 
     if json {
         let doc = payload::paths(&routes, total, vec![from_lookup, to_lookup]);
+        let doc = json_answer(&store, doc, false);
         println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
@@ -2874,7 +2904,20 @@ fn cmd_daemon(args: &[String]) -> Result<()> {
 /// the behavior every existing client already depends on.
 struct McpSession {
     default_root: PathBuf,
-    graphs: HashMap<PathBuf, InMemoryGraph>,
+    graphs: HashMap<PathBuf, Loaded>,
+}
+
+/// A project's graph, and the modification time of the database it was read
+/// from. A running daemon rewrites that database on every save; a session that
+/// kept its first load answered from it for the rest of its life (#189).
+struct Loaded {
+    graph: InMemoryGraph,
+    db_modified: Option<std::time::SystemTime>,
+}
+
+/// When `root`'s graph database was last written, if it exists.
+fn db_modified(root: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(db_path(root).ok()?).ok()?.modified().ok()
 }
 
 impl McpSession {
@@ -2900,12 +2943,19 @@ impl McpSession {
         std::fs::canonicalize(arg).map_err(|e| format!("no such project root '{arg}': {e}"))
     }
 
+    /// `root`'s graph, reloaded first when its database changed since it was read.
     fn graph(&mut self, root: &Path) -> Result<&mut InMemoryGraph, String> {
-        if !self.graphs.contains_key(root) {
+        let current = db_modified(root);
+        let fresh = self
+            .graphs
+            .get(root)
+            .is_some_and(|l| current.is_some() && l.db_modified == current);
+        if !fresh {
             self.load(root).map_err(|e| format!("{e:#}"))?;
         }
         self.graphs
             .get_mut(root)
+            .map(|l| &mut l.graph)
             .ok_or_else(|| format!("no graph for {}", root.display()))
     }
 
@@ -2915,8 +2965,10 @@ impl McpSession {
         if !db_path(root)?.exists() {
             index_project(&[root.to_path_buf()], None)?;
         }
+        let db_modified = db_modified(root);
         let graph = RedbStore::open(db_path(root)?).load()?;
-        self.graphs.insert(root.to_path_buf(), graph);
+        self.graphs
+            .insert(root.to_path_buf(), Loaded { graph, db_modified });
         Ok(())
     }
 }
@@ -3216,7 +3268,7 @@ fn cmd_search(args: &[String]) -> Result<()> {
     let hits = search_hits(&graph, &query);
     let shown: Vec<_> = hits.iter().take(budget).collect();
     if json {
-        let doc = payload::search(&hits, budget);
+        let doc = json_answer(&store, payload::search(&hits, budget), false);
         println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
@@ -3302,16 +3354,15 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
 
     let root = session.resolve_root(str_arg("root").as_deref())?;
     let root = root.as_path();
+    if name == "reindex" {
+        let roots = recorded_roots(root).map_err(|e| e.to_string())?;
+        let summary = index_project(&roots, None).map_err(|e| e.to_string())?;
+        session.load(root).map_err(|e| format!("{e:#}"))?;
+        return Ok(mcp_text(json!({ "reindexed": summary })));
+    }
     let graph = session.graph(root)?;
 
-    match name {
-        "reindex" => {
-            let roots = recorded_roots(root).map_err(|e| e.to_string())?;
-            let summary = index_project(&roots, None).map_err(|e| e.to_string())?;
-            let db = db_path(root).map_err(|e| e.to_string())?;
-            *graph = RedbStore::open(db).load().map_err(|e| e.to_string())?;
-            Ok(mcp_text(json!({ "reindexed": summary })))
-        }
+    let doc = match name {
         "locate" => {
             let task = str_arg("task").ok_or("task required")?;
             let budget = usize_arg("budget", 10);
@@ -3319,11 +3370,11 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
             let tags = store.read_roots().map_err(|e| e.to_string())?;
             let located = query::locate(graph, &task, budget);
             let mut sources = Sources::new(tags.clone(), root);
-            Ok(mcp_text(locate_payload(&located, &tags, &mut sources)))
+            Ok(locate_payload(&located, &tags, &mut sources))
         }
         "search" => {
             let hits = search_hits(graph, &str_arg("query").ok_or("query required")?);
-            Ok(mcp_text(payload::search(&hits, usize_arg("limit", 30))))
+            Ok(payload::search(&hits, usize_arg("limit", 30)))
         }
         "impact" => {
             // `symbol` and `symbols` together model a multi-symbol change, the
@@ -3345,7 +3396,7 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 lookups.push(lookup_json(name, &nodes, how));
             }
             let result = query::impact(graph, &seeds, usize_arg("budget", 20));
-            Ok(mcp_text(payload::impact(graph, &result, lookups)))
+            Ok(payload::impact(graph, &result, lookups))
         }
         "review_focus" => {
             // the same namespacing the CLI does: a multi-root index stores
@@ -3359,7 +3410,7 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 diff_or_explain(root, base.as_deref()).map_err(|e| format!("{e:#}"))?,
             );
             let r = query::review_focus(graph, &changed, usize_arg("budget", 15), &tag);
-            Ok(mcp_text(review_payload(&r)))
+            Ok(review_payload(&r))
         }
         "neighbors" => {
             let sym = str_arg("symbol").ok_or("symbol required")?;
@@ -3378,7 +3429,7 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 usize_arg("depth", 1),
                 Some(usize_arg("limit", 50)),
             );
-            Ok(mcp_text(doc))
+            Ok(doc)
         }
         "risk" => {
             let t = str_arg("target").ok_or("target required")?;
@@ -3390,7 +3441,7 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 caveat.as_deref(),
                 Some(usize_arg("limit", 50)),
             );
-            Ok(mcp_text(doc))
+            Ok(doc)
         }
         "path" => {
             let from = str_arg("from").ok_or("from required")?;
@@ -3403,7 +3454,7 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
             ];
             let (depth, limit) = (usize_arg("depth", 6), usize_arg("limit", 3));
             let (routes, total) = payload::routes(graph, &starts, &targets, depth, limit);
-            Ok(mcp_text(payload::paths(&routes, total, lookups)))
+            Ok(payload::paths(&routes, total, lookups))
         }
         "explain_edge" => {
             let from = str_arg("from").ok_or("from required")?;
@@ -3414,10 +3465,14 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 lookup_json(&from, &froms, how_from),
                 lookup_json(&to, &tos, how_to),
             ];
-            Ok(mcp_text(payload::explain(graph, &froms, &tos, lookups)))
+            Ok(payload::explain(graph, &froms, &tos, lookups))
         }
         other => Err(format!("unknown tool: {other}")),
-    }
+    }?;
+    // an agent edits code between calls, and MCP is where it reads answers: the
+    // stderr warning the CLI prints never reaches it (#189)
+    let store = RedbStore::open(db_path(root).map_err(|e| e.to_string())?);
+    Ok(mcp_text(json_answer(&store, doc, false)))
 }
 
 fn cmd_review(args: &[String]) -> Result<()> {
@@ -3452,7 +3507,12 @@ fn cmd_review(args: &[String]) -> Result<()> {
     }
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&review_payload(&r))?);
+        let doc = json_answer(
+            &store,
+            review_payload(&r),
+            args.iter().any(|a| a == "--sync"),
+        );
+        println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
         let cut = r.total.saturating_sub(r.focus.len());
         let note = if cut > 0 {
@@ -3495,7 +3555,8 @@ fn cmd_risk(args: &[String]) -> Result<()> {
     let query = positional(args).context(USAGE)?.clone();
     let root: PathBuf = flag_value(args, "--root").map_or_else(|| ".".into(), PathBuf::from);
 
-    let graph = RedbStore::open(db_path(&root)?).load()?;
+    let store = RedbStore::open(db_path(&root)?);
+    let graph = store.load()?;
     // match by symbol name/qualified name, or by module path (file)
     let (nodes, lookup) = payload::risk_targets(&graph, &query).map_err(anyhow::Error::msg)?;
 
@@ -3509,6 +3570,7 @@ fn cmd_risk(args: &[String]) -> Result<()> {
 
     if json {
         let doc = payload::risk(&nodes, lookup, caveat.as_deref(), None);
+        let doc = json_answer(&store, doc, false);
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
         let shown = |v: f32| git_term(v).map_or_else(|| "?".to_owned(), |v| format!("{v:.2}"));
@@ -3562,6 +3624,7 @@ fn cmd_neighbors(args: &[String]) -> Result<()> {
     // array per match printed back to back is not parseable JSON (#130)
     if json {
         let doc = payload::neighbors(&graph, &matches, lookup, dir, depth, None);
+        let doc = json_answer(&store, doc, false);
         println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
@@ -4417,5 +4480,25 @@ mod tests {
             err.contains("no such project root '/definitely/not/a/repo'"),
             "{err}"
         );
+    }
+
+    /// A daemon (or another `ripple index`) rewrites the database while an MCP
+    /// session is open. The session used to keep its first load forever, so a
+    /// function added since was "no symbol" until the agent called `reindex` (#189).
+    #[test]
+    fn an_mcp_session_reloads_a_graph_rewritten_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.ts"), "export function first() {}\n").unwrap();
+        let mut session = McpSession::new(root.clone()).unwrap();
+        assert!(session.graph(&root).unwrap().lookup("second").is_none());
+
+        std::fs::write(
+            root.join("a.ts"),
+            "export function first() {}\nexport function second() {}\n",
+        )
+        .unwrap();
+        index_project(std::slice::from_ref(&root), None).unwrap();
+        assert!(session.graph(&root).unwrap().lookup("second").is_some());
     }
 }
