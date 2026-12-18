@@ -215,13 +215,19 @@ from outside the type, each marked `→ member`, since code reaches a module by 
 functions. A name can be given as `Owner.member` or `Owner::member` when the member's own
 name is ambiguous.
 
-`--json` prints one object, `{direction, lookup, neighbors}`, however many symbols the name
-matched. Each row names the matched symbol it answers about in `target` / `target_module`.
+`--json` prints one object, `{direction, lookup, shown, total, neighbors}`, however many
+symbols the name matched. Each row names the matched symbol it answers about in `target` /
+`target_module`.
 
 When a name matches loosely or more than once, the note saying so goes to stderr. In `--json`
-output `impact` and `path` carry it as `lookups` and `neighbors` as `lookup`: the match rule
-(`exact`, `qualified_suffix`, `substring`), the candidate count, `ambiguous`, and the first
-matched symbols.
+output `impact` and `path` carry it as `lookups`, and `neighbors` and `risk` as `lookup`:
+the match rule (`exact`, `qualified_suffix`, `substring`, or `file` for a `risk` path), the
+candidate count, `ambiguous`, and the first matched symbols.
+
+Every `--json` row that names a symbol carries `symbol`, `qualified`, `kind`, `module` and
+`line`, and every budgeted answer `shown` and `total`. The MCP tools and the daemon return
+these same documents, from the same code. An `impact` row also has `site_line`, where it
+uses the symbol it was reached from.
 
 ## `ripple path <from> <to>`
 

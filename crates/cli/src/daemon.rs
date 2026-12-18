@@ -576,25 +576,14 @@ fn dispatch(registry: &Arc<Registry>, req: Request) -> Response {
                 Ok(g) => g,
                 Err(e) => return Response::err(e),
             };
-            let Some((seeds, _)) = graph.lookup(&symbol) else {
-                return Response::err(format!("no symbol matched: {symbol}"));
+            let (seeds, how) = match crate::payload::lookup(&graph, &symbol, None) {
+                Ok(found) => found,
+                Err(e) => return Response::err(e),
             };
+            let lookups = vec![crate::payload::lookup_json(&symbol, &seeds, how)];
             let ids: Vec<_> = seeds.iter().map(|n| n.id).collect();
             let result = query::impact(&graph, &ids, budget.unwrap_or(20));
-            let hits: Vec<_> = result
-                .hits
-                .iter()
-                .map(|h| {
-                    serde_json::json!({
-                        "symbol": h.node.name,
-                        "module": h.node.module_path,
-                        "score": h.score,
-                        "via": format!("{:?}", h.via),
-                        "depth": h.depth,
-                    })
-                })
-                .collect();
-            Response::ok(serde_json::json!({ "total": result.hits.len(), "hits": hits }))
+            Response::ok(crate::payload::impact(&graph, &result, lookups))
         }
         Request::Neighbors {
             root,
@@ -606,36 +595,28 @@ fn dispatch(registry: &Arc<Registry>, req: Request) -> Response {
                 Ok(g) => g,
                 Err(e) => return Response::err(e),
             };
-            let Some((seeds, _)) = graph.lookup(&symbol) else {
-                return Response::err(format!("no symbol matched: {symbol}"));
-            };
-            let inbound = !matches!(dir.as_deref(), Some("out"));
-            let direction = if inbound { Dir::In } else { Dir::Out };
-            // match the CLI exactly: the same edge-kind filter (so a `Tests` edge
-            // isn't reported as a caller), and dedup across the ambiguous seed set so
-            // one neighbor of two same-named matches isn't listed twice (#101 parity)
-            let mut seen = HashSet::new();
-            let mut rows = Vec::new();
-            for start in seeds.iter().map(|n| n.id) {
-                for hop in graph.neighbors(
-                    start,
-                    direction,
-                    Some(&crate::NEIGHBOR_KINDS),
-                    depth.unwrap_or(1),
-                ) {
-                    if seen.insert((hop.node.id, hop.edge.kind as u8)) {
-                        rows.push(serde_json::json!({
-                            "symbol": hop.node.name,
-                            "module": hop.node.module_path,
-                            "kind": format!("{:?}", hop.edge.kind),
-                            "confidence": hop.edge.confidence,
-                        }));
-                    }
+            // the same default as the CLI and MCP: outward unless asked. This socket
+            // used to default inward, so one request meant opposite things (#188)
+            let direction = match dir.as_deref() {
+                None | Some("out") => Dir::Out,
+                Some("in") => Dir::In,
+                Some(other) => {
+                    return Response::err(format!("dir must be \"in\" or \"out\", got {other:?}"))
                 }
-            }
-            Response::ok(
-                serde_json::json!({ "direction": if inbound {"in"} else {"out"}, "neighbors": rows }),
-            )
+            };
+            let (seeds, how) = match crate::payload::lookup(&graph, &symbol, None) {
+                Ok(found) => found,
+                Err(e) => return Response::err(e),
+            };
+            let lookup = crate::payload::lookup_json(&symbol, &seeds, how);
+            Response::ok(crate::payload::neighbors(
+                &graph,
+                &seeds,
+                lookup,
+                direction,
+                depth.unwrap_or(1),
+                None,
+            ))
         }
     }
 }

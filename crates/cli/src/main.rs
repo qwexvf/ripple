@@ -4,12 +4,14 @@
 //!   ripple neighbors <symbol>      M1: traverse the persisted graph
 
 mod daemon;
+mod payload;
 mod riskeval;
 mod stats;
 mod verify;
 
 use anyhow::{bail, Context, Result};
 use ir::EdgeKind;
+use payload::lookup_json;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -844,31 +846,9 @@ fn cmd_impact(args: &[String]) -> Result<()> {
         warn_if_stale(&store, &touched);
     }
     if json {
-        let out: Vec<_> = hits
-            .iter()
-            .map(|h| {
-                // `from` makes the result a graph rather than a list: depth and via
-                // say how far and along what kind of edge, never from where
-                let parent = graph.get(h.from);
-                serde_json::json!({
-                    "symbol": h.node.name, "module": h.node.module_path,
-                    "kind": format!("{:?}", h.node.kind),
-                    "score": h.score, "weight": h.weight, "confidence": h.confidence,
-                    "depth": h.depth,
-                    "via": format!("{:?}", h.via), "risk": h.node.risk.composite,
-                    "from": parent.map(|n| n.name.clone()),
-                    "from_module": parent.map(|n| n.module_path.clone()),
-                })
-            })
-            .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "shown": hits.len(),
-                "reached": result.reached,
-                "lookups": lookups,
-                "hits": out,
-            }))?
+            serde_json::to_string_pretty(&payload::impact(&graph, &result, lookups))?
         );
     } else {
         let cut = result.reached.saturating_sub(hits.len());
@@ -1045,38 +1025,15 @@ fn lookup_or_bail<'a>(
     query: &str,
     args: &[String],
 ) -> Result<(Vec<&'a ir::Node>, Value)> {
-    let Some((nodes, how)) = graph.lookup(query) else {
-        bail!("no symbol matched: {query}");
-    };
-    // narrow before saying anything: `--in-file` is the answer to the ambiguity,
+    // narrowed before saying anything: `--in-file` is the answer to the ambiguity,
     // so a note about symbols the user already excluded is noise
-    let nodes = narrow_to_file(nodes, query, args)?;
+    let (nodes, how) =
+        payload::lookup(graph, query, flag_value(args, "--in-file")).map_err(anyhow::Error::msg)?;
     if let Some(note) = lookup_note(query, &nodes, how) {
         eprintln!("{note}");
     }
     let described = lookup_json(query, &nodes, how);
     Ok((nodes, described))
-}
-
-/// The machine-readable form of `lookup_note`: which rule matched the query, how
-/// many symbols it matched, and the first few of them. `ambiguous` is true whenever
-/// the answer is about anything other than one exactly-named symbol.
-fn lookup_json(query: &str, nodes: &[&ir::Node], how: store::Match) -> Value {
-    const SHOWN: usize = 10;
-    let rule = match how {
-        store::Match::Exact => "exact",
-        store::Match::QualifiedSuffix => "qualified_suffix",
-        store::Match::Substring => "substring",
-    };
-    json!({
-        "query": query,
-        "match": rule,
-        "candidates": nodes.len(),
-        "ambiguous": how != store::Match::Exact || nodes.len() > 1,
-        "matched": nodes.iter().take(SHOWN).map(|n| json!({
-            "name": n.name, "module": n.module_path, "kind": format!("{:?}", n.kind),
-        })).collect::<Vec<_>>(),
-    })
 }
 
 /// What to say about a lookup whose answer isn't one exactly-named symbol.
@@ -1211,13 +1168,12 @@ fn write_index_pointers(primary: &Path, roots: &[(String, PathBuf)]) -> Result<(
 /// (namespacing, `total`, `changed_lines`, `untested_known`).
 fn review_payload(r: &query::ReviewResult) -> Value {
     json!({
-        "focus": r.focus.iter().map(|f| json!({
-            "symbol": f.node.name, "module": f.node.module_path,
+        "focus": r.focus.iter().map(|f| payload::row(&f.node, json!({
             "lines": [f.node.span.start_line, f.node.span.end_line],
             "priority": f.review_priority, "downstream": f.downstream,
             "changed_lines": f.changed_lines,
             "reasons": f.reasons,
-        })).collect::<Vec<_>>(),
+        }))).collect::<Vec<_>>(),
         // without `total` a caller reads focus.len() as the size of the diff (#41)
         "total": r.total,
         "missing_cochange": r.missing_cochange.iter().map(|n| &n.module_path).collect::<Vec<_>>(),
@@ -1275,27 +1231,6 @@ fn stale_modules(
     stale
 }
 
-/// `--in-file <substr>`: narrow a name that matched several symbols to the ones in
-/// a matching file. One name is routinely several symbols (`get` is seven
-/// resolvers), and without this the only way to read the right one was `awk`.
-fn narrow_to_file<'a>(
-    matches: Vec<&'a ir::Node>,
-    symbol: &str,
-    args: &[String],
-) -> Result<Vec<&'a ir::Node>> {
-    let Some(want) = flag_value(args, "--in-file") else {
-        return Ok(matches);
-    };
-    let narrowed: Vec<&ir::Node> = matches
-        .into_iter()
-        .filter(|n| n.module_path.contains(want))
-        .collect();
-    if narrowed.is_empty() {
-        bail!("no symbol '{symbol}' in a file matching '{want}'");
-    }
-    Ok(narrowed)
-}
-
 /// `ripple path <from> <to>`: how does one symbol reach another?
 ///
 /// Answering this used to take one `neighbors` call per hop, assembled by hand — and
@@ -1320,50 +1255,11 @@ fn cmd_path(args: &[String]) -> Result<()> {
     let (starts, from_lookup) = lookup_or_bail(&graph, from, &[])?;
     let (targets, to_lookup) = lookup_or_bail(&graph, to, &[])?;
 
-    let mut routes: Vec<(String, String, query::Route)> = Vec::new();
-    for s in &starts {
-        for t in &targets {
-            if s.id == t.id {
-                continue;
-            }
-            for r in query::paths(&graph, s.id, t.id, depth, limit) {
-                routes.push((hit_name(s), hit_name(t), r));
-            }
-        }
-    }
-    routes.sort_by(|a, b| {
-        a.2.steps
-            .len()
-            .cmp(&b.2.steps.len())
-            .then(b.2.confidence.total_cmp(&a.2.confidence))
-    });
-    routes.truncate(limit);
+    let (routes, total) = payload::routes(&graph, &starts, &targets, depth, limit);
 
     if json {
-        let out: Vec<Value> = routes
-            .iter()
-            .map(|(from, to, r)| {
-                json!({
-                    "from": from, "to": to,
-                    "hops": r.steps.len(),
-                    "confidence": r.confidence,
-                    "steps": r.steps.iter().map(|s| json!({
-                        "edge": format!("{:?}", s.edge.kind),
-                        "edge_confidence": s.edge.confidence,
-                        "source": format!("{:?}", s.edge.source),
-                        "site_line": s.edge.site.start_line,
-                        "symbol": s.node.name, "module": s.node.module_path,
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "lookups": [from_lookup, to_lookup],
-                "routes": out,
-            }))?
-        );
+        let doc = payload::paths(&routes, total, vec![from_lookup, to_lookup]);
+        println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
     if routes.is_empty() {
@@ -1374,6 +1270,7 @@ fn cmd_path(args: &[String]) -> Result<()> {
         return Ok(());
     }
     for (i, (start, end, r)) in routes.iter().enumerate() {
+        let (start, end) = (hit_name(start), hit_name(end));
         println!(
             "route {} — {} hops, confidence {:.2}",
             i + 1,
@@ -1394,7 +1291,7 @@ fn cmd_path(args: &[String]) -> Result<()> {
             );
             println!("  ▼ {}", hit_name(&s.node));
         }
-        if end != &hit_name(&r.steps[r.steps.len() - 1].node) {
+        if end != hit_name(&r.steps[r.steps.len() - 1].node) {
             println!("  (ends at {end})");
         }
     }
@@ -3109,8 +3006,10 @@ fn mcp_tools() -> Value {
             "description": "Risk-ranked blast radius of changing a symbol (what depends on it), across languages/services.",
             "inputSchema": obj(json!({
                 "symbol": { "type": "string", "description": "exact symbol/qualified name (see `search`)" },
+                "symbols": { "type": "array", "items": { "type": "string" }, "description": "more symbols changed together; their blast radii are unioned. `symbol` or `symbols` is required" },
+                "in_file": { "type": "string", "description": "keep only matches whose file path contains this, when a name is ambiguous" },
                 "budget": { "type": "integer", "description": "max hits (default 20)" }
-            }), json!(["symbol"]))
+            }), json!([]))
         },
         {
             "name": "review_focus",
@@ -3125,7 +3024,8 @@ fn mcp_tools() -> Value {
             "description": "Direct callers/importers (in) or callees/imports (out) of a symbol.",
             "inputSchema": obj(json!({
                 "symbol": { "type": "string" },
-                "direction": { "type": "string", "enum": ["in", "out"] },
+                "in_file": { "type": "string", "description": "keep only matches whose file path contains this, when a name is ambiguous" },
+                "direction": { "type": "string", "enum": ["in", "out"], "description": "in = callers/importers, out = callees/imports (default out)" },
                 "depth": { "type": "integer" },
                 "limit": { "type": "integer", "description": "max results (default 50)" }
             }), json!(["symbol"]))
@@ -3133,7 +3033,10 @@ fn mcp_tools() -> Value {
         {
             "name": "risk",
             "description": "Git-derived risk (churn, bug-density, ownership, composite) for a symbol or file.",
-            "inputSchema": obj(json!({ "target": { "type": "string" } }), json!(["target"]))
+            "inputSchema": obj(json!({
+                "target": { "type": "string" },
+                "limit": { "type": "integer", "description": "max rows (default 50)" }
+            }), json!(["target"]))
         },
         {
             "name": "path",
@@ -3313,21 +3216,8 @@ fn cmd_search(args: &[String]) -> Result<()> {
     let hits = search_hits(&graph, &query);
     let shown: Vec<_> = hits.iter().take(budget).collect();
     if json {
-        let out: Vec<_> = shown
-            .iter()
-            .map(|(score, n)| {
-                json!({
-                    "symbol": n.name, "qualified": n.qualified_name, "module": n.module_path,
-                    "line": n.span.start_line, "kind": format!("{:?}", n.kind), "score": score,
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({ "shown": out.len(), "total": hits.len(), "results": out })
-            )?
-        );
+        let doc = payload::search(&hits, budget);
+        println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
     if hits.is_empty() {
@@ -3433,58 +3323,29 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
         }
         "search" => {
             let hits = search_hits(graph, &str_arg("query").ok_or("query required")?);
-            let limit = usize_arg("limit", 30);
-            let total = hits.len();
-            let out: Vec<_> = hits
-                .iter()
-                .take(limit)
-                .map(|(score, n)| {
-                    json!({
-                        "symbol": n.name, "qualified": n.qualified_name, "module": n.module_path,
-                        "kind": format!("{:?}", n.kind), "score": score,
-                    })
-                })
-                .collect();
-            Ok(mcp_text(
-                json!({ "shown": out.len(), "total": total, "results": out }),
-            ))
+            Ok(mcp_text(payload::search(&hits, usize_arg("limit", 30))))
         }
         "impact" => {
-            let sym = str_arg("symbol").ok_or("symbol required")?;
-            let seeds: Vec<_> = graph
-                .lookup(&sym)
-                .map(|(nodes, _)| nodes)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|n| n.id)
-                .collect();
-            if seeds.is_empty() {
-                return Ok(mcp_text(
-                    json!({ "error": format!("no symbol '{sym}' — try `search`") }),
-                ));
+            // `symbol` and `symbols` together model a multi-symbol change, the
+            // same as several names on the CLI
+            let mut names: Vec<String> = str_arg("symbol").into_iter().collect();
+            if let Some(more) = a.get("symbols").and_then(Value::as_array) {
+                names.extend(more.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            if names.is_empty() {
+                return Err("symbol or symbols required".into());
+            }
+            let in_file = str_arg("in_file");
+            let mut seeds = Vec::new();
+            let mut lookups = Vec::new();
+            for name in &names {
+                let (nodes, how) = payload::lookup(graph, name, in_file.as_deref())
+                    .map_err(|e| format!("{e} — try `search`"))?;
+                seeds.extend(nodes.iter().map(|n| n.id));
+                lookups.push(lookup_json(name, &nodes, how));
             }
             let result = query::impact(graph, &seeds, usize_arg("budget", 20));
-            let out: Vec<_> = result
-                .hits
-                .iter()
-                .map(|h| {
-                    let parent = graph.get(h.from);
-                    json!({
-                        "symbol": h.node.name, "module": h.node.module_path,
-                        "score": h.score, "weight": h.weight, "confidence": h.confidence,
-                        "depth": h.depth,
-                        "via": format!("{:?}", h.via), "risk": h.node.risk.composite,
-                        "from": parent.map(|n| n.name.clone()),
-                        "from_module": parent.map(|n| n.module_path.clone()),
-                    })
-                })
-                .collect();
-            Ok(mcp_text(json!({
-                "seeds_matched": seeds.len(),
-                "shown": result.hits.len(),
-                "reached": result.reached,
-                "blast_radius": out,
-            })))
+            Ok(mcp_text(payload::impact(graph, &result, lookups)))
         }
         "review_focus" => {
             // the same namespacing the CLI does: a multi-root index stores
@@ -3507,92 +3368,53 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
             } else {
                 Dir::Out
             };
-            let depth = usize_arg("depth", 1);
-            let limit = usize_arg("limit", 50);
-            let mut out = Vec::new();
-            for start in graph.lookup(&sym).map(|(n, _)| n).unwrap_or_default() {
-                for h in graph.neighbors(start.id, dir, Some(&NEIGHBOR_KINDS), depth) {
-                    out.push(json!({
-                        "symbol": h.node.name, "module": h.node.module_path,
-                        "edge": format!("{:?}", h.edge.kind), "confidence": h.edge.confidence, "depth": h.depth,
-                    }));
-                }
-            }
-            let total = out.len();
-            out.truncate(limit);
-            Ok(mcp_text(
-                json!({ "shown": out.len(), "total": total, "neighbors": out }),
-            ))
+            let (nodes, how) = payload::lookup(graph, &sym, str_arg("in_file").as_deref())?;
+            let lookup = lookup_json(&sym, &nodes, how);
+            let doc = payload::neighbors(
+                graph,
+                &nodes,
+                lookup,
+                dir,
+                usize_arg("depth", 1),
+                Some(usize_arg("limit", 50)),
+            );
+            Ok(mcp_text(doc))
         }
         "risk" => {
             let t = str_arg("target").ok_or("target required")?;
-            let mut hits = graph.lookup(&t).map(|(n, _)| n).unwrap_or_default();
-            if hits.is_empty() {
-                hits = graph.nodes_in_file(&t);
-            }
-            let out: Vec<_> = hits
-                .iter()
-                .take(50)
-                .map(|n| {
-                    json!({
-                        "symbol": n.name, "module": n.module_path,
-                        "composite": n.risk.composite, "churn": n.risk.churn,
-                        "bug_density": n.risk.bug_density, "ownership": n.risk.ownership,
-                    })
-                })
-                .collect();
-            Ok(mcp_text(json!({ "risk": out })))
+            let (nodes, lookup) = payload::risk_targets(graph, &t)?;
+            let caveat = overlay::history_caveat(overlay::history(root));
+            let doc = payload::risk(
+                &nodes,
+                lookup,
+                caveat.as_deref(),
+                Some(usize_arg("limit", 50)),
+            );
+            Ok(mcp_text(doc))
         }
         "path" => {
             let from = str_arg("from").ok_or("from required")?;
             let to = str_arg("to").ok_or("to required")?;
-            let widen = |q: &str| graph.lookup(q).map(|(n, _)| n).unwrap_or_default();
+            let (starts, how_from) = payload::lookup(graph, &from, None)?;
+            let (targets, how_to) = payload::lookup(graph, &to, None)?;
+            let lookups = vec![
+                lookup_json(&from, &starts, how_from),
+                lookup_json(&to, &targets, how_to),
+            ];
             let (depth, limit) = (usize_arg("depth", 6), usize_arg("limit", 3));
-            let mut routes = Vec::new();
-            for s in widen(&from) {
-                for t in widen(&to) {
-                    if s.id == t.id {
-                        continue;
-                    }
-                    for r in query::paths(graph, s.id, t.id, depth, limit) {
-                        routes.push(json!({
-                            "hops": r.steps.len(),
-                            "confidence": r.confidence,
-                            "from": s.name, "from_module": s.module_path,
-                            "steps": r.steps.iter().map(|st| json!({
-                                "edge": format!("{:?}", st.edge.kind),
-                                "edge_confidence": st.edge.confidence,
-                                "site_line": st.edge.site.start_line,
-                                "symbol": st.node.name, "module": st.node.module_path,
-                            })).collect::<Vec<_>>(),
-                        }));
-                    }
-                }
-            }
-            routes.truncate(limit);
-            Ok(mcp_text(json!({ "routes": routes })))
+            let (routes, total) = payload::routes(graph, &starts, &targets, depth, limit);
+            Ok(mcp_text(payload::paths(&routes, total, lookups)))
         }
         "explain_edge" => {
             let from = str_arg("from").ok_or("from required")?;
             let to = str_arg("to").ok_or("to required")?;
-            let widen = |q: &str| graph.lookup(q).map(|(n, _)| n).unwrap_or_default();
-            let to_ids: std::collections::HashSet<_> =
-                widen(&to).into_iter().map(|n| n.id).collect();
-            let mut out = Vec::new();
-            for f in widen(&from) {
-                for e in graph.out_edges(f.id).iter().chain(graph.in_edges(f.id)) {
-                    let other = if e.src == f.id { e.dst } else { e.src };
-                    if to_ids.contains(&other) {
-                        out.push(json!({
-                            "kind": format!("{:?}", e.kind), "confidence": e.confidence,
-                            "source": format!("{:?}", e.source),
-                            "direction": if e.src == f.id { "from→to" } else { "to→from" },
-                            "site_line": e.site.start_line,
-                        }));
-                    }
-                }
-            }
-            Ok(mcp_text(json!({ "edges": out })))
+            let (froms, how_from) = payload::lookup(graph, &from, None)?;
+            let (tos, how_to) = payload::lookup(graph, &to, None)?;
+            let lookups = vec![
+                lookup_json(&from, &froms, how_from),
+                lookup_json(&to, &tos, how_to),
+            ];
+            Ok(mcp_text(payload::explain(graph, &froms, &tos, lookups)))
         }
         other => Err(format!("unknown tool: {other}")),
     }
@@ -3675,23 +3497,7 @@ fn cmd_risk(args: &[String]) -> Result<()> {
 
     let graph = RedbStore::open(db_path(&root)?).load()?;
     // match by symbol name/qualified name, or by module path (file)
-    let mut hits: Vec<_> = graph
-        .lookup(&query)
-        .map(|(nodes, _)| nodes)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|n| (n.name.clone(), n.module_path.clone(), n.risk))
-        .collect();
-    if hits.is_empty() {
-        hits = graph
-            .nodes_in_file(&query)
-            .into_iter()
-            .map(|n| (n.name.clone(), n.module_path.clone(), n.risk))
-            .collect();
-    }
-    if hits.is_empty() {
-        bail!("no symbol or file matching: {query}");
-    }
+    let (nodes, lookup) = payload::risk_targets(&graph, &query).map_err(anyhow::Error::msg)?;
 
     // without history the git terms are 0.00, which reads as "least risky"; say
     // "unknown" instead (#124)
@@ -3702,24 +3508,16 @@ fn cmd_risk(args: &[String]) -> Result<()> {
     }
 
     if json {
-        let out: Vec<_> = hits
-            .iter()
-            .map(|(name, module, r)| {
-                serde_json::json!({
-                    "name": name, "module": module,
-                    "composite": r.composite, "churn": git_term(r.churn),
-                    "bug_density": git_term(r.bug_density), "ownership": git_term(r.ownership),
-                    "fanout": r.fanout, "test_proximity": r.test_proximity,
-                    "git_signals_unknown": caveat,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        let doc = payload::risk(&nodes, lookup, caveat.as_deref(), None);
+        println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
         let shown = |v: f32| git_term(v).map_or_else(|| "?".to_owned(), |v| format!("{v:.2}"));
-        for (name, module, r) in &hits {
+        for n in &nodes {
+            let r = &n.risk;
             println!(
-                "{name} ({module})\n  composite {:.2} | churn {} bug {} ownership {} fanout {:.2} tested {:.2}",
+                "{} ({})\n  composite {:.2} | churn {} bug {} ownership {} fanout {:.2} tested {:.2}",
+                n.name,
+                n.module_path,
                 r.composite,
                 shown(r.churn),
                 shown(r.bug_density),
@@ -3762,7 +3560,11 @@ fn cmd_neighbors(args: &[String]) -> Result<()> {
     };
     // one document per invocation, however many symbols the name matched: one
     // array per match printed back to back is not parseable JSON (#130)
-    let mut json_rows: Vec<Value> = Vec::new();
+    if json {
+        let doc = payload::neighbors(&graph, &matches, lookup, dir, depth, None);
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
     // shared by every symbol the name matched: the cap is per answer
     let mut snippets = SNIPPET_ROWS;
     for start in matches {
@@ -3772,29 +3574,7 @@ fn cmd_neighbors(args: &[String]) -> Result<()> {
         } else {
             Vec::new()
         };
-        if json {
-            json_rows.extend(hops.iter().map(|h| {
-                serde_json::json!({
-                    "name": h.node.name, "kind": format!("{:?}", h.node.kind),
-                    "edge": format!("{:?}", h.edge.kind), "confidence": h.edge.confidence,
-                    "module": h.node.module_path, "line": row_line(h, dir), "depth": h.depth,
-                    // which node this hop hangs off — without it a depth-3 walk is
-                    // a flat list and the chain can't be reconstructed
-                    "from": parent_of(h, dir).and_then(|p| graph.get(p)).map(|n| n.name.clone()),
-                    // which matched symbol this row answers about, when the name was ambiguous
-                    "target": start.name, "target_module": start.module_path,
-                })
-            }));
-            json_rows.extend(via_members.iter().map(|(h, member)| {
-                serde_json::json!({
-                    "name": h.node.name, "kind": format!("{:?}", h.node.kind),
-                    "edge": format!("{:?}", h.edge.kind), "confidence": h.edge.confidence,
-                    "module": h.node.module_path, "line": row_line(h, Dir::In), "depth": 1,
-                    "from": member.name, "via_member": member.name,
-                    "target": start.name, "target_module": start.module_path,
-                })
-            }));
-        } else {
+        {
             println!(
                 "{arrow} {} ({}) [{}]",
                 start.name,
@@ -3840,16 +3620,6 @@ fn cmd_neighbors(args: &[String]) -> Result<()> {
                 );
             }
         }
-    }
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "direction": if dir == Dir::In { "in" } else { "out" },
-                "lookup": lookup,
-                "neighbors": json_rows,
-            }))?
-        );
     }
     Ok(())
 }
@@ -4444,22 +4214,14 @@ mod tests {
     #[test]
     fn in_file_narrows_an_ambiguous_name() {
         let (a, b) = (named("run", "crates/cli/verify.rs"), named("run", "b.ts"));
-        let args = v(&["run", "--in-file", "verify.rs"]);
-
-        let narrowed = narrow_to_file(vec![&a, &b], "run", &args).unwrap();
+        let narrowed = payload::narrow(vec![&a, &b], "run", Some("verify.rs")).unwrap();
         assert_eq!(narrowed.len(), 1);
         assert_eq!(narrowed[0].module_path, "crates/cli/verify.rs");
 
         // no match is an error naming the filter, not a silent empty answer
-        let miss = v(&["run", "--in-file", "nowhere.ex"]);
-        assert!(narrow_to_file(vec![&a, &b], "run", &miss).is_err());
+        assert!(payload::narrow(vec![&a, &b], "run", Some("nowhere.ex")).is_err());
         // and without the flag nothing is dropped
-        assert_eq!(
-            narrow_to_file(vec![&a, &b], "run", &v(&["run"]))
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(payload::narrow(vec![&a, &b], "run", None).unwrap().len(), 2);
     }
 
     /// `load_current(sync=true)` answers from the working tree, not the last index:
@@ -4595,7 +4357,7 @@ mod tests {
         let err = check_args("impact", &json!({ "symbol": "x", "rooot": "/tmp" })).unwrap_err();
         assert_eq!(
             err,
-            "unknown argument for tool 'impact': 'rooot' — accepted: budget, root, symbol"
+            "unknown argument for tool 'impact': 'rooot' — accepted: budget, in_file, root, symbol, symbols"
         );
 
         let err = check_args("locate", &json!({ "task": "x", "a": 1, "b": 2 })).unwrap_err();

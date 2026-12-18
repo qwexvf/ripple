@@ -68,7 +68,10 @@ Newline-delimited JSON over a Unix domain socket — one request object, one res
 {"op":"status"}
 ```
 
-A response is `{"ok":true,"data":{…}}` or `{"ok":false,"error":"…"}`.
+A response is `{"ok":true,"data":{…}}` or `{"ok":false,"error":"…"}`. The `data` of
+`impact` and `neighbors` is the same document `ripple impact --json` and
+`ripple neighbors --json` print. `dir` defaults to `out`, as on the CLI and in MCP, and a
+value other than `in` or `out` is an error.
 
 ## Running under systemd (Linux)
 
