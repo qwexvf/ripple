@@ -23,6 +23,10 @@ fn self_check(p: &Parser) -> bool {
     p.ok()
 }
 
+pub fn describe(parse: bool) -> String {
+    format!("{}", if parse { 1 } else { 2 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

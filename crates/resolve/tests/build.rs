@@ -669,6 +669,11 @@ fn rust_calls_inside_macro_arguments_link() {
             .any(|(d, _)| *d == SymbolId::of("lib.rs", "self_check")),
         "{check:?}"
     );
+
+    // an identifier before a brace group is a condition or a struct literal, not
+    // a call: `if parse { … }` named the bool, not `fn parse` (#198)
+    let describe = calls(SymbolId::of("lib.rs", "describe"));
+    assert!(describe.is_empty(), "{describe:?}");
 }
 
 /// A name shared across languages is a coincidence, and a call through a stdlib
