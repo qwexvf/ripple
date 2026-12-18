@@ -330,21 +330,29 @@ pub struct ReviewResult {
 /// 1-1 (#190). A field is part of its container's shape, so its lines go to the
 /// container. Lines no symbol contains are top-level code (imports, module
 /// statements) and go to the file's module node.
+///
+/// A pure deletion (`deleted`: the line the removed block sat after, and its
+/// length) leaves no line to credit. It belongs to the innermost symbol that
+/// contains both lines around the gap: deleting a null check from a function
+/// changed that function, and `review` used to miss it entirely (#191).
 fn credit_lines(
     graph: &InMemoryGraph,
     changed: &HashMap<String, Vec<(u32, u32)>>,
+    deleted: &HashMap<String, Vec<(u32, u32)>>,
 ) -> HashMap<SymbolId, u32> {
     let mut by_file: HashMap<&str, Vec<&Node>> = HashMap::new();
     for node in graph.nodes() {
-        if changed.contains_key(&node.module_path) {
+        if changed.contains_key(&node.module_path) || deleted.contains_key(&node.module_path) {
             by_file
                 .entry(node.module_path.as_str())
                 .or_default()
                 .push(node);
         }
     }
+    let empty: Vec<(u32, u32)> = Vec::new();
+    let paths: std::collections::BTreeSet<&String> = changed.keys().chain(deleted.keys()).collect();
     let mut credit: HashMap<SymbolId, u32> = HashMap::new();
-    for (path, ranges) in changed {
+    for path in paths {
         let nodes = by_file.get(path.as_str()).map_or(&[][..], Vec::as_slice);
         let module = nodes.iter().find(|n| is_module(n)).map(|n| n.id);
         let sites: Vec<(u32, u32, SymbolId)> = nodes
@@ -355,19 +363,27 @@ fn credit_lines(
                     .map(move |sp| (sp.start_line, sp.end_line, n.id))
             })
             .collect();
-        for &(rs, re) in ranges {
+        // the innermost site containing lines lo..=hi: the shortest; among equals
+        // the later start is the nested one, and the id makes the choice total
+        let owner_of = |lo: u32, hi: u32| -> Option<SymbolId> {
+            sites
+                .iter()
+                .filter(|&&(s, e, _)| s <= lo && hi <= e)
+                .min_by_key(|&&(s, e, id)| (e - s, std::cmp::Reverse(s), id.0))
+                .map(|&(_, _, id)| id)
+                .or(module)
+        };
+        for &(rs, re) in changed.get(path).unwrap_or(&empty) {
             for line in rs..=re {
-                // innermost = shortest site; among equals the later start is the
-                // nested one, and the id makes the choice total
-                let owner = sites
-                    .iter()
-                    .filter(|&&(s, e, _)| s <= line && line <= e)
-                    .min_by_key(|&&(s, e, id)| (e - s, std::cmp::Reverse(s), id.0))
-                    .map(|&(_, _, id)| id)
-                    .or(module);
-                if let Some(id) = owner {
+                if let Some(id) = owner_of(line, line) {
                     *credit.entry(id).or_insert(0) += 1;
                 }
+            }
+        }
+        // the gap a deletion left sits between line `after` and the next one
+        for &(after, count) in deleted.get(path).unwrap_or(&empty) {
+            if let Some(id) = owner_of(after, after.saturating_add(1)) {
+                *credit.entry(id).or_insert(0) += count;
             }
         }
     }
@@ -422,6 +438,7 @@ const TEST_SIDE_WEIGHT: f32 = 0.25;
 pub fn review_focus(
     graph: &InMemoryGraph,
     changed: &HashMap<String, Vec<(u32, u32)>>,
+    deleted: &HashMap<String, Vec<(u32, u32)>>,
     budget: usize,
     scope: &str,
 ) -> ReviewResult {
@@ -429,7 +446,7 @@ pub fn review_focus(
     // site counts: Elixir's multi-clause functions and reopened classes are one
     // symbol written several times, and reading only the primary span made editing
     // the second clause drop the function from the review entirely.
-    let credit = credit_lines(graph, changed);
+    let credit = credit_lines(graph, changed, deleted);
     let mut changed_syms: Vec<Node> = credit
         .keys()
         .filter_map(|id| graph.get(*id).cloned())
@@ -512,12 +529,13 @@ pub fn review_focus(
     // missing co-change: files co-changing with a changed file but not in the diff
     let mut missing = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for path in changed.keys() {
+    let in_diff = |p: &str| changed.contains_key(p) || deleted.contains_key(p);
+    for path in changed.keys().chain(deleted.keys()) {
         let module = SymbolId::module(path);
         for e in graph.out_edges(module) {
             if e.kind == EdgeKind::ChangesWith && e.confidence >= 0.5 {
                 if let Some(n) = graph.get(e.dst) {
-                    if !changed.contains_key(&n.module_path) && seen.insert(e.dst) {
+                    if !in_diff(&n.module_path) && seen.insert(e.dst) {
                         missing.push(n.clone());
                     }
                 }
@@ -1126,7 +1144,7 @@ mod tests {
         .into_iter()
         .collect();
 
-        let r = review_focus(&graph, &changed, 10, "");
+        let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
         let hub_item = r.focus.iter().find(|f| f.node.name == "hub").expect("hub");
         let leaf_item = r
             .focus
@@ -1164,7 +1182,7 @@ mod tests {
         // the whole of one, a single line of the other
         let changed = HashMap::from([("a.ts".to_owned(), vec![(1, 60), (100, 100)])]);
 
-        let r = review_focus(&graph, &changed, 10, "");
+        let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
         let names: Vec<&str> = r.focus.iter().map(|f| f.node.name.as_str()).collect();
         assert_eq!(names, vec!["rewritten", "grazed"]);
 
@@ -1194,7 +1212,7 @@ mod tests {
         );
         let row = |lines: Vec<(u32, u32)>| {
             let changed = HashMap::from([("lib.rs".to_owned(), lines)]);
-            let r = review_focus(&graph, &changed, 10, "");
+            let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
             r.focus
                 .iter()
                 .map(|f| (f.node.name.clone(), f.changed_lines))
@@ -1220,6 +1238,33 @@ mod tests {
         );
     }
 
+    /// Deleting lines from a function changes it, though no line of it is left to
+    /// point at: git reports such a hunk with zero new lines, and `review` skipped
+    /// it (#191). A deletion between two functions belongs to neither.
+    #[test]
+    fn a_pure_deletion_inside_a_symbol_marks_it_changed() {
+        let mut guard = node("a.ts", "guard");
+        (guard.span.start_line, guard.span.end_line) = (1, 10);
+        let mut next = node("a.ts", "next");
+        (next.span.start_line, next.span.end_line) = (11, 20);
+        let graph = InMemoryGraph::from_parts(vec![guard.clone(), next], Vec::new());
+        let none = HashMap::new();
+
+        let inside = HashMap::from([("a.ts".to_owned(), vec![(4, 3)])]);
+        let r = review_focus(&graph, &none, &inside, 10, "");
+        assert_eq!(r.focus.len(), 1);
+        assert_eq!(r.focus[0].node.id, guard.id);
+        assert_eq!(
+            r.focus[0].changed_lines, 3,
+            "the deleted lines are the change"
+        );
+
+        let between = HashMap::from([("a.ts".to_owned(), vec![(10, 5)])]);
+        assert!(review_focus(&graph, &none, &between, 10, "")
+            .focus
+            .is_empty());
+    }
+
     /// A symbol with several definition sites is ordinary code — Elixir's
     /// multi-clause functions, a reopened class. Reading only the primary span made
     /// editing the second clause drop the function from the review entirely.
@@ -1242,7 +1287,7 @@ mod tests {
 
         for line in [10, 20] {
             let changed = HashMap::from([("players.ex".to_owned(), vec![(line, line)])]);
-            let r = review_focus(&graph, &changed, 10, "");
+            let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
             assert_eq!(
                 r.focus.len(),
                 1,
@@ -1264,10 +1309,10 @@ mod tests {
         let graph = InMemoryGraph::from_parts(vec![tested, test_fn, untested], vec![tests_edge]);
 
         let web = HashMap::from([("web/src/util.ts".to_owned(), vec![(1, 1)])]);
-        assert!(review_focus(&graph, &web, 10, "web/").tests_known);
+        assert!(review_focus(&graph, &web, &HashMap::new(), 10, "web/").tests_known);
 
         let api = HashMap::from([("api/src/client.ts".to_owned(), vec![(1, 1)])]);
-        let r = review_focus(&graph, &api, 10, "api/");
+        let r = review_focus(&graph, &api, &HashMap::new(), 10, "api/");
         assert!(
             !r.tests_known,
             "the other repo's tests say nothing about this one"
@@ -1293,11 +1338,11 @@ mod tests {
         let graph = InMemoryGraph::from_parts(nodes, Vec::new());
         let changed = HashMap::from([("a.ts".to_owned(), vec![(1, 5)])]);
 
-        let r = review_focus(&graph, &changed, 2, "");
+        let r = review_focus(&graph, &changed, &HashMap::new(), 2, "");
         assert_eq!(r.focus.len(), 2, "budget still truncates");
         assert_eq!(r.total, 5, "and the count survives the truncation");
 
-        let all = review_focus(&graph, &changed, 20, "");
+        let all = review_focus(&graph, &changed, &HashMap::new(), 20, "");
         assert_eq!(all.focus.len(), 5);
         assert_eq!(all.total, 5, "nothing cut, nothing to report");
     }
@@ -1317,7 +1362,7 @@ mod tests {
             ("crates/lang/src/cpp/mod.rs".to_owned(), vec![(1, 1)]),
         ]);
 
-        let r = review_focus(&graph, &changed, 10, "");
+        let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
         assert_eq!(r.focus.len(), 2, "the helper is down-weighted, not dropped");
         assert_eq!(
             r.focus[0].node.id,

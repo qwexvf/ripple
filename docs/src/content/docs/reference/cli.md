@@ -199,7 +199,8 @@ rev (`HEAD~3`, a branch, a merge base) to review a range. Each row gives the sym
 range (`file:start-end`), which is the hunk to open. Each changed line is credited to the innermost symbol that contains
 it, so adding a method reports the method, not also the class around it; a container is
 listed only for lines none of its members cover, and the file itself only for top-level
-lines (imports, module statements). A base git cannot resolve is an error naming
+lines (imports, module statements). A hunk that only deletes lines changes the symbol around the gap
+it leaves, and its deleted lines count as that symbol's changed lines. A base git cannot resolve is an error naming
 it, never an empty review: a typo used to print "no changes to review" and exit 0.
 
 ## `ripple neighbors <symbol>`

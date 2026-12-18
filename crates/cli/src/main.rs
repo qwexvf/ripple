@@ -1213,7 +1213,7 @@ fn review_payload(r: &query::ReviewResult) -> Value {
 
 /// The diff `review` ranks, with a git failure named instead of read as "no
 /// changes" (#185). Shared by the CLI and the MCP tool.
-fn diff_or_explain(root: &Path, base: Option<&str>) -> Result<HashMap<String, Vec<(u32, u32)>>> {
+fn diff_or_explain(root: &Path, base: Option<&str>) -> Result<overlay::DiffLines> {
     overlay::diff_lines(root, base).map_err(|e| {
         let what = base.map_or_else(
             || "the working tree against HEAD".to_owned(),
@@ -1225,17 +1225,19 @@ fn diff_or_explain(root: &Path, base: Option<&str>) -> Result<HashMap<String, Ve
 
 /// Re-key a diff's repo-relative paths as the module paths the graph stores.
 /// A single-root index has an empty tag and this is the identity.
-fn namespaced(
-    tag: &str,
-    changed: HashMap<String, Vec<(u32, u32)>>,
-) -> HashMap<String, Vec<(u32, u32)>> {
+fn namespaced(tag: &str, diff: overlay::DiffLines) -> overlay::DiffLines {
     if tag.is_empty() {
-        return changed;
+        return diff;
     }
-    changed
-        .into_iter()
-        .map(|(path, ranges)| (resolve::namespace(tag, &path), ranges))
-        .collect()
+    let rekey = |m: HashMap<String, Vec<(u32, u32)>>| -> HashMap<String, Vec<(u32, u32)>> {
+        m.into_iter()
+            .map(|(path, ranges)| (resolve::namespace(tag, &path), ranges))
+            .collect()
+    };
+    overlay::DiffLines {
+        added: rekey(diff.added),
+        deleted: rekey(diff.deleted),
+    }
 }
 
 /// Which of `modules` no longer hash to what they were indexed as, sorted.
@@ -2252,7 +2254,7 @@ fn measure_case(repo_root: &Path, case: &overlay::SzzCase) -> Result<Option<Case
             return Ok(None);
         }
         // full ranking, so a defective symbol past the budget still gets a rank
-        let r = query::review_focus(&graph, &changed, usize::MAX, "");
+        let r = query::review_focus(&graph, &changed.added, &changed.deleted, usize::MAX, "");
         let total = r.focus.len();
         let rank = r
             .focus
@@ -3409,7 +3411,13 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 &tag,
                 diff_or_explain(root, base.as_deref()).map_err(|e| format!("{e:#}"))?,
             );
-            let r = query::review_focus(graph, &changed, usize_arg("budget", 15), &tag);
+            let r = query::review_focus(
+                graph,
+                &changed.added,
+                &changed.deleted,
+                usize_arg("budget", 15),
+                &tag,
+            );
             Ok(review_payload(&r))
         }
         "neighbors" => {
@@ -3493,17 +3501,23 @@ fn cmd_review(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let mut graph = load_current(&store, &root, args.iter().any(|a| a == "--sync"))?;
-    let seeds: Vec<ir::SymbolId> = changed
+    let files: HashSet<&str> = changed
+        .added
         .keys()
+        .chain(changed.deleted.keys())
+        .map(String::as_str)
+        .collect();
+    let seeds: Vec<ir::SymbolId> = files
+        .iter()
         .flat_map(|f| graph.nodes_in_file(f))
         .map(|n| n.id)
         .collect();
     graph = verify_upgrade(&mut store, graph, &root, args, &seeds, json)?;
-    let r = query::review_focus(&graph, &changed, budget, &tag);
+    let r = query::review_focus(&graph, &changed.added, &changed.deleted, budget, &tag);
     // the spans a diff is attributed to come from the index, so an index older
     // than the edits attributes changed lines to whatever used to be there
     if !args.iter().any(|a| a == "--sync") {
-        warn_if_stale(&store, &changed.keys().map(String::as_str).collect());
+        warn_if_stale(&store, &files);
     }
 
     if json {
