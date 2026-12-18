@@ -216,11 +216,28 @@ pub fn mine_cached(root: &Path) -> GitOverlay {
 ///
 /// A git failure is an error, not an empty map: a misspelled base used to read as
 /// "no changes to review", the answer that tells a reviewer to stop looking (#185).
-pub fn diff_lines(
-    root: &Path,
-    base: Option<&str>,
-) -> Result<HashMap<String, Vec<(u32, u32)>>, git2::Error> {
+pub fn diff_lines(root: &Path, base: Option<&str>) -> Result<DiffLines, git2::Error> {
     try_diff(root, base)
+}
+
+/// What a diff changed, per index-root-relative path, in working-tree line
+/// numbers.
+#[derive(Debug, Default, Clone)]
+pub struct DiffLines {
+    /// Line ranges the diff added or rewrote.
+    pub added: HashMap<String, Vec<(u32, u32)>>,
+    /// Pure deletions: the working-tree line the removed block sat after, and how
+    /// many lines it had. Such a hunk has no new line to point at, and dropping it
+    /// hid every edit that only removed code (#191). A file deleted outright is
+    /// not here: none of its symbols are left to credit.
+    pub deleted: HashMap<String, Vec<(u32, u32)>>,
+}
+
+impl DiffLines {
+    /// Did the diff change nothing?
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.deleted.is_empty()
+    }
 }
 
 /// One held-out commit: what it touched, and whether it looks like a fix.
@@ -542,10 +559,7 @@ fn try_szz(
     })
 }
 
-fn try_diff(
-    root: &Path,
-    base: Option<&str>,
-) -> Result<HashMap<String, Vec<(u32, u32)>>, git2::Error> {
+fn try_diff(root: &Path, base: Option<&str>) -> Result<DiffLines, git2::Error> {
     let repo = git2::Repository::discover(root)?;
     let workdir = repo
         .workdir()
@@ -567,27 +581,40 @@ fn try_diff(
         .show_untracked_content(true);
     let diff = repo.diff_tree_to_workdir_with_index(Some(&old_tree), Some(&mut opts))?;
 
-    let mut map: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    let mut out = DiffLines::default();
     diff.foreach(
         &mut |_, _| true,
         None,
         Some(&mut |delta, hunk| {
-            let added = hunk.new_lines();
-            if added == 0 {
-                return true; // pure deletion — no added lines to attribute
+            if delta.status() == git2::Delta::Deleted {
+                return true; // nothing of the file is left to attribute a line to
             }
-            if let Some(p) = delta.new_file().path() {
-                if let Ok(rel) = workdir.join(p).strip_prefix(&index_root) {
-                    let key = rel.to_string_lossy().replace('\\', "/");
-                    let start = hunk.new_start();
-                    map.entry(key).or_default().push((start, start + added - 1));
-                }
+            let Some(p) = delta.new_file().path() else {
+                return true;
+            };
+            let full = workdir.join(p);
+            let Ok(rel) = full.strip_prefix(&index_root) else {
+                return true;
+            };
+            let key = rel.to_string_lossy().replace('\\', "/");
+            let (start, added) = (hunk.new_start(), hunk.new_lines());
+            if added == 0 {
+                // git numbers a zero-length new side by the line before the gap
+                out.deleted
+                    .entry(key)
+                    .or_default()
+                    .push((start, hunk.old_lines()));
+            } else {
+                out.added
+                    .entry(key)
+                    .or_default()
+                    .push((start, start + added - 1));
             }
             true
         }),
         None,
     )?;
-    Ok(map)
+    Ok(out)
 }
 
 fn try_mine(root: &Path) -> Result<GitOverlay, git2::Error> {
@@ -1201,8 +1228,8 @@ mod tests {
         std::fs::write(dir.path().join("out/bundle.js"), "x\n").unwrap();
 
         let changed = diff_lines(dir.path(), None).unwrap();
-        assert_eq!(changed.get("new.ts"), Some(&vec![(1, 2)]));
-        assert!(!changed.contains_key("out/bundle.js"), "{changed:?}");
+        assert_eq!(changed.added.get("new.ts"), Some(&vec![(1, 2)]));
+        assert!(!changed.added.contains_key("out/bundle.js"), "{changed:?}");
     }
 
     #[test]
@@ -1213,6 +1240,30 @@ mod tests {
         let err = diff_lines(dir.path(), Some("no-such-rev")).unwrap_err();
         assert!(err.message().contains("no-such-rev"), "{err}");
         assert!(diff_lines(dir.path(), None).unwrap().is_empty());
+    }
+
+    /// A hunk that only removes lines used to be skipped, so deleting code from a
+    /// function was invisible to `review` (#191).
+    #[test]
+    fn a_pure_deletion_is_recorded_at_the_line_it_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        commit(&repo, 0, &["a.ts"]);
+        let path = dir.path().join("a.ts");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.ts")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@e").unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "three lines", &tree, &[&head])
+            .unwrap();
+        std::fs::write(&path, "one\nthree\n").unwrap();
+
+        let changed = diff_lines(dir.path(), None).unwrap();
+        assert!(changed.added.is_empty(), "{changed:?}");
+        assert_eq!(changed.deleted.get("a.ts"), Some(&vec![(1, 1)]));
     }
 
     #[test]
