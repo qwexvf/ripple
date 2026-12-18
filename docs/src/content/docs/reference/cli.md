@@ -90,7 +90,7 @@ cross-service: 23 consumer selection(s) matched no provider (22 GraphQL field(s)
 ```
 
 GraphQL misses are fields matched through the schema and stay a count; the rest are
-calls with a site, which `ripple dangling` lists. Neither number is a defect count — a selection on a scalar field has no resolver to
+calls with a site, which `ripple dangling` lists. Neither number is a defect count: a selection on a scalar field has no resolver to
 find, and a schema field nothing calls is ordinary. They are there because the
 alternative is silence: 11 GraphQL operations were once lost to a codegen casing
 convention, and the edge count alone could not say so.

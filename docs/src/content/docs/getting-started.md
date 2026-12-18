@@ -68,16 +68,16 @@ blast radius of link — 20 of 110 hits (ranked) — 90 more cut by --budget 20:
 
 Read the columns left to right:
 
-- **`1.58`** — the ranking key: how much of the change's weight reaches this symbol
+- **`1.58`** is the ranking key: how much of the change's weight reaches this symbol
   (decaying with every hop), scaled by how risky the symbol itself is. This is the
   whole point; a flat set of 110 dependents would not tell you to look at
   `build_incremental` first.
-- **`Calls<0.95>`** — the edge kind it arrived on and the confidence that the
+- **`Calls<0.95>`** is the edge kind it arrived on and the confidence that the
   dependency exists: the product of the edge confidences along the path. `1.0` means
   extracted directly from source. Anything lower is inferred, and ripple splits
   confidence across ambiguous candidates rather than inventing one edge.
 - **`d1`** is the depth: `d1` calls your symbol directly, `d2` calls something that does.
-- **`20 of 110 hits ... 90 more cut by --budget 20`** — the truncation is stated. It is
+- **`20 of 110 hits ... 90 more cut by --budget 20`**: the truncation is stated. It is
   never silent, which matters when an agent is consuming this.
 
 A `ChangesWith` line in that list is the interesting case: it is a place that has no
