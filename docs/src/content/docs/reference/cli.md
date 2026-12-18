@@ -196,7 +196,10 @@ substring, and no match is an error rather than an empty answer.
 Ranks the symbols changed in a diff by review priority — risk × downstream reach — with a
 reason on each line. With no `<base>` it diffs the working tree against `HEAD`; give it a
 rev (`HEAD~3`, a branch, a merge base) to review a range. Each row gives the symbol's line
-range (`file:start-end`), which is the hunk to open. A base git cannot resolve is an error naming
+range (`file:start-end`), which is the hunk to open. Each changed line is credited to the innermost symbol that contains
+it, so adding a method reports the method, not also the class around it; a container is
+listed only for lines none of its members cover, and the file itself only for top-level
+lines (imports, module statements). A base git cannot resolve is an error naming
 it, never an empty review: a typo used to print "no changes to review" and exit 0.
 
 ## `ripple neighbors <symbol>`
