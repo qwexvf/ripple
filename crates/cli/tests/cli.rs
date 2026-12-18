@@ -373,3 +373,90 @@ fn json_answers_name_the_files_that_changed_since_indexing() {
     );
     assert_eq!(mcp[0]["stale"], serde_json::json!(["a.ts"]));
 }
+
+/// Deleting a function that is still called, and adding a required parameter to
+/// one, were invisible to `review`: it saw only the symbols left after the change
+/// (#196). Both come from comparing each touched file with its base version.
+#[test]
+fn review_compares_each_touched_file_with_its_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-C", root, "-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("run git")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("util.ts"),
+        "export function parseToken(raw: string, key: string) {\n  return raw + key;\n}\n\
+         export function legacyHash(s: string) {\n  return s;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("api.ts"),
+        "import { parseToken, legacyHash } from \"./util\";\n\
+         export function handler(r: string) {\n  return parseToken(r, \"k\") + legacyHash(r);\n}\n",
+    )
+    .unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    assert!(ripple(&["index", root]).status.success());
+
+    std::fs::write(
+        src.join("util.ts"),
+        "export function parseToken(raw: string, key: string, strict: boolean) {\n  return strict ? raw : key;\n}\n",
+    )
+    .unwrap();
+    let out = ripple(&["review", "--sync", "--json", "--root", root]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let based = &doc["base_diff"];
+
+    let deleted = based["deleted"].as_array().unwrap();
+    let legacy = deleted
+        .iter()
+        .find(|d| d["symbol"] == "legacyHash")
+        .unwrap_or_else(|| panic!("legacyHash deleted: {based}"));
+    assert!(
+        legacy["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["module"] == "src/api.ts" && c["holder"] == "handler"),
+        "the caller left behind: {legacy}"
+    );
+
+    let sig = based["signature_changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["symbol"] == "parseToken")
+        .unwrap_or_else(|| panic!("parseToken signature: {based}"));
+    assert_eq!(sig["old"]["min"], 2);
+    assert_eq!(sig["new"]["min"], 3);
+    assert!(sig["callers_outside_diff"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["module"] == "src/api.ts"));
+
+    let arity = based["arity_mismatch"].as_array().unwrap();
+    assert!(
+        arity.iter().any(|a| a["symbol"] == "parseToken"
+            && a["args"] == 2
+            && a["call"]["holder"] == "handler"),
+        "a two-argument call no longer fits: {based}"
+    );
+}

@@ -107,6 +107,17 @@ pub struct RefRec {
     /// called here. Resolved like a call, linked as a reference (#176).
     #[serde(default)]
     pub value: bool,
+    /// Arguments the call passes, when syntax can tell (#196).
+    #[serde(default)]
+    pub args: Option<u32>,
+}
+
+/// A definition's parameter list, kept beside the defs rather than on `ir::Node`:
+/// only `review`'s comparison with a base version reads it (#196).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SigRec {
+    pub def: SymbolId,
+    pub signature: lang::arity::Signature,
 }
 
 /// A local identifier → type-name binding (`const b = new Bar()`, `(b: Bar)`).
@@ -153,6 +164,9 @@ pub struct FileExtract {
     /// Cross-service facts (Absinthe fields, GraphQL ops, TS Document usage, …),
     /// extracted from the same parse so files aren't parsed twice.
     pub cross: lang::cross::CrossFacts,
+    /// Parameter lists of the definitions whose grammar exposes one. No
+    /// `serde(default)`: an older cache row must be a miss, not "no signatures".
+    pub signatures: Vec<SigRec>,
 }
 
 /// An adapter's queries, compiled once and reused across all files. Compiling a
@@ -300,7 +314,7 @@ pub fn extract_file(
         .context("tree-sitter returned no tree")?;
     let src = source.as_bytes();
 
-    let mut defs = extract_defs(&tree, &queries.tags, src, module_path, adapter)?;
+    let (mut defs, mut signatures) = extract_defs(&tree, &queries.tags, src, module_path, adapter)?;
     // Defs with no defining AST node (a Svelte/Vue single-file component, named by
     // its file). The adapter mints these directly since no `@name` capture can. #47
     defs.extend(adapter.synthetic_defs(module_path, tree.root_node(), src));
@@ -319,7 +333,7 @@ pub fn extract_file(
     let mut refs = queries
         .refs
         .as_ref()
-        .map(|q| extract_refs(&tree, q, src))
+        .map(|q| extract_refs(&tree, q, src, adapter))
         .transpose()?
         .unwrap_or_default();
     let mut bindings = queries
@@ -349,13 +363,15 @@ pub fn extract_file(
             };
             let ea = ea.as_ref();
             let eroot = etree.root_node();
-            defs.extend(extract_defs(&etree, &eq.tags, src, module_path, ea)?);
+            let (edefs, esigs) = extract_defs(&etree, &eq.tags, src, module_path, ea)?;
+            defs.extend(edefs);
+            signatures.extend(esigs);
             if let Some(q) = eq.imports.as_ref() {
                 imports.extend(extract_imports(&etree, q, src)?);
                 reexports.extend(extract_reexports(&etree, q, src)?);
             }
             if let Some(q) = eq.refs.as_ref() {
-                refs.extend(extract_refs(&etree, q, src)?);
+                refs.extend(extract_refs(&etree, q, src, ea)?);
             }
             if let Some(q) = eq.bindings.as_ref() {
                 bindings.extend(extract_bindings(&etree, q, src)?);
@@ -373,6 +389,7 @@ pub fn extract_file(
         bindings,
         test_scopes,
         cross,
+        signatures,
     })
 }
 
@@ -416,6 +433,40 @@ pub fn extract(source: &str, adapter: &dyn LanguageAdapter) -> Result<Vec<Node>>
     Ok(extract_file(source, adapter, "<file>", &queries, Some(&embed))?.defs)
 }
 
+/// One file's full extract under `module_path`, outside an index run: `review`
+/// parses the base and working-tree versions of the files a diff touched (#196).
+///
+/// Queries are compiled into `compiled` on first use, for the file's adapter and
+/// any it embeds, so a diff of many files in one language compiles them once.
+pub fn extract_source(
+    source: &str,
+    adapter: &dyn LanguageAdapter,
+    module_path: &str,
+    registry: &[Box<dyn LanguageAdapter>],
+    compiled: &mut HashMap<&'static str, Queries>,
+) -> Result<FileExtract> {
+    if !compiled.contains_key(adapter.id()) {
+        compiled.insert(adapter.id(), Queries::compile(adapter)?);
+    }
+    for id in embedded_ids(source, adapter) {
+        if compiled.contains_key(id) {
+            continue;
+        }
+        if let Some(a) = registry.iter().find(|a| a.id() == id) {
+            compiled.insert(id, Queries::compile(a.as_ref())?);
+        }
+    }
+    let compiled: &HashMap<&'static str, Queries> = compiled;
+    let queries = compiled
+        .get(adapter.id())
+        .context("queries for the file's own adapter")?;
+    let embed = EmbedCtx {
+        registry,
+        queries: compiled,
+    };
+    extract_file(source, adapter, module_path, queries, Some(&embed))
+}
+
 /// Which adapters `source` embeds regions of, by id. Empty for most languages.
 fn embedded_ids(source: &str, adapter: &dyn LanguageAdapter) -> Vec<&'static str> {
     let mut parser = Parser::new();
@@ -441,7 +492,7 @@ fn extract_defs(
     src: &[u8],
     module_path: &str,
     adapter: &dyn LanguageAdapter,
-) -> Result<Vec<Node>> {
+) -> Result<(Vec<Node>, Vec<SigRec>)> {
     let query = &matcher.query;
     let names = query.capture_names();
     let mut cursor = QueryCursor::new();
@@ -449,6 +500,7 @@ fn extract_defs(
     let listed = adapter.export_lists(tree.root_node(), src);
 
     let mut nodes = Vec::new();
+    let mut signatures = Vec::new();
     while let Some(m) = matches.next() {
         if !predicates_hold(query, m, src) || !matcher.regexes_hold(m, src) {
             continue;
@@ -469,8 +521,12 @@ fn extract_defs(
             // export/private + name qualification are language-specific → adapter.
             let qualified_name = adapter.qualified_name(kind, &name, def_node, src);
             let is_default_export = adapter.is_default_export(def_node, &name, src);
+            let id = SymbolId::of(module_path, &qualified_name);
+            if let Some(signature) = adapter.signature(def_node, src) {
+                signatures.push(SigRec { def: id, signature });
+            }
             nodes.push(Node {
-                id: SymbolId::of(module_path, &qualified_name),
+                id,
                 kind,
                 name,
                 qualified_name,
@@ -486,7 +542,7 @@ fn extract_defs(
             });
         }
     }
-    Ok(nodes)
+    Ok((nodes, signatures))
 }
 
 /// Re-export statements, from the same query as imports (`reexport.*` captures).
@@ -622,7 +678,12 @@ fn extract_imports(tree: &Tree, matcher: &Matcher, src: &[u8]) -> Result<Vec<Imp
 /// narrowed by a more specific one — an adapter marks the exceptions instead
 /// (Elixir: everything inside `@spec get(id :: String.t()) :: t()` parses as
 /// calls, but names types).
-fn extract_refs(tree: &Tree, matcher: &Matcher, src: &[u8]) -> Result<Vec<RefRec>> {
+fn extract_refs(
+    tree: &Tree,
+    matcher: &Matcher,
+    src: &[u8],
+    adapter: &dyn LanguageAdapter,
+) -> Result<Vec<RefRec>> {
     let query = &matcher.query;
     let names = query.capture_names();
     let mut cursor = QueryCursor::new();
@@ -664,6 +725,11 @@ fn extract_refs(tree: &Tree, matcher: &Matcher, src: &[u8]) -> Result<Vec<RefRec
                         .and_then(|q| q.utf8_text(src).ok())
                         .map(str::to_owned),
                     value,
+                    args: if value {
+                        None
+                    } else {
+                        adapter.call_args(n, src)
+                    },
                 });
             }
         } else if let Some(n) = member {
@@ -675,6 +741,11 @@ fn extract_refs(tree: &Tree, matcher: &Matcher, src: &[u8]) -> Result<Vec<RefRec
                     receiver: Some(receiver_of(recv, src)),
                     qualifier: None,
                     value,
+                    args: if value {
+                        None
+                    } else {
+                        adapter.call_args(n, src)
+                    },
                 });
             }
         }

@@ -457,3 +457,44 @@ pub(crate) fn dangling_ranked(graph: &InMemoryGraph) -> Vec<&ir::Dangling> {
     });
     records
 }
+
+fn site_rows(graph: &InMemoryGraph, sites: &[crate::basediff::Site]) -> Vec<Value> {
+    sites
+        .iter()
+        .map(|s| {
+            json!({
+                "module": s.module,
+                "line": s.line,
+                "holder": graph.get(s.caller).map(|n| n.name.clone()),
+            })
+        })
+        .collect()
+}
+
+fn arity(sig: &lang::arity::Signature) -> Value {
+    json!({ "params": sig.params, "min": sig.min, "max": sig.max })
+}
+
+/// What the diff changed relative to the base version of each file (#196).
+pub(crate) fn base_diff(graph: &InMemoryGraph, d: &crate::basediff::BaseDiff) -> Value {
+    json!({
+        "deleted": d.deleted.iter().map(|x| row(&x.def, json!({
+            "callers": site_rows(graph, &x.callers),
+        }))).collect::<Vec<_>>(),
+        "signature_changed": d.signatures.iter().map(|x| row(&x.def, json!({
+            "old": arity(&x.old),
+            "new": arity(&x.new),
+            "callers_outside_diff": site_rows(graph, &x.callers_outside),
+        }))).collect::<Vec<_>>(),
+        "arity_mismatch": d.arity.iter().map(|x| row(&x.def, json!({
+            "call": site_rows(graph, std::slice::from_ref(&x.site)).remove(0),
+            "args": x.args,
+            "old": arity(&x.old),
+            "new": arity(&x.new),
+        }))).collect::<Vec<_>>(),
+        "calls_changed": d.calls.iter().map(|x| row(&x.def, json!({
+            "gained": x.gained,
+            "lost": x.lost,
+        }))).collect::<Vec<_>>(),
+    })
+}

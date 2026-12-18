@@ -223,6 +223,26 @@ more changed symbols share one, it is said once in `notes` (printed under the he
 instead of on every row. The scores themselves are unchanged. A base git cannot resolve is an error naming
 it, never an empty review: a typo used to print "no changes to review" and exit 0.
 
+`base_diff` compares each file the diff touched with its version at the base (`HEAD`
+without one), parsed with the same extractor:
+
+- `deleted`: symbols the base had and the working tree does not, each with the `callers`
+  still referencing it. Callers come from the last index's edges into the symbol and from
+  dangling imports, so they are found even when the index was rebuilt after the deletion.
+- `signature_changed`: symbols whose parameter list changed, with the old and new list and
+  the bounds a call must meet (`min`, and `max`, which is `null` behind a rest parameter),
+  plus the callers the diff did not touch.
+- `arity_mismatch`: calls whose argument count fit the old signature and does not fit the
+  new one. A count syntax cannot tell (a spread argument) is never reported.
+- `calls_changed`: names each surviving symbol calls now and did not before (`gained`),
+  and the reverse (`lost`).
+
+Parameter lists are read from the grammar's `parameters` field, so a language whose
+grammar has none (Elixir) has no signature to compare. The human output prints the
+referenced deletions and the arity mismatches first. If a base cannot be read or parsed
+the comparison is skipped with a warning on stderr and `base_diff` is `null`; the rest of
+the review still answers.
+
 `dangling` lists references to names their in-repo target does not define (see
 `ripple dangling`) whose file is in the diff, or whose import names a file in the diff. The
 second kind is how a deleted function's callers show up: their imports in untouched files now

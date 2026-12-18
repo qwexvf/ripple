@@ -2,6 +2,7 @@
 //! `.scm` query data files). Adding a language = a new module + a registry line;
 //! nothing above `ir` changes. See docs/05-language-support.md.
 
+pub mod arity;
 pub mod c;
 pub mod cpp;
 pub mod cross;
@@ -327,6 +328,19 @@ pub trait LanguageAdapter: Send + Sync {
         doc_comment::preceding(def, src)
     }
 
+    /// What `def`'s parameter list accepts, for the arity check `review` runs
+    /// against a function's base version (#196). The default reads the grammar's
+    /// `parameters` field; override for a grammar that spells it otherwise.
+    fn signature(&self, def: tree_sitter::Node, src: &[u8]) -> Option<arity::Signature> {
+        arity::signature(def, src)
+    }
+
+    /// Arguments the call around a referenced `name` passes, or `None` when syntax
+    /// cannot tell. The default reads the grammar's `arguments` field.
+    fn call_args(&self, name: tree_sitter::Node, src: &[u8]) -> Option<u32> {
+        arity::call_args(name, src)
+    }
+
     /// Tier 1: imports.scm capturing `@import.source`, `@import.name`, `@import.default`.
     fn imports_query(&self) -> Option<&'static str> {
         None
@@ -449,7 +463,7 @@ pub fn registry() -> Vec<Box<dyn LanguageAdapter>> {
 /// `embedded_regions`, `extract_cross`, `qualified_name`, `test_scopes`, etc. Query
 /// sources and grammar changes are caught automatically by `registry_fingerprint`;
 /// this is the escape hatch for the Rust that isn't a query string. See #71.
-const EXTRACT_LOGIC_VERSION: u32 = 4;
+const EXTRACT_LOGIC_VERSION: u32 = 5;
 
 /// A fingerprint of every adapter's extraction *inputs*: the `.scm` query sources,
 /// the grammar identity, and `EXTRACT_LOGIC_VERSION`.

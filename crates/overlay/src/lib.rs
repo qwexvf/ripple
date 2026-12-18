@@ -240,13 +240,41 @@ pub struct DiffLines {
     /// hid every edit that only removed code (#191). A file deleted outright is
     /// not here: none of its symbols are left to credit.
     pub deleted: HashMap<String, Vec<(u32, u32)>>,
+    /// Files the diff deleted outright, sorted. Their symbols are gone, and only a
+    /// comparison with the base version can say which ones (#196).
+    pub removed: Vec<String>,
 }
 
 impl DiffLines {
     /// Did the diff change nothing?
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.deleted.is_empty()
+        self.added.is_empty() && self.deleted.is_empty() && self.removed.is_empty()
     }
+}
+
+/// The text of `rel` (index-root-relative) at `base`, or at `HEAD` without one.
+/// `Ok(None)` when the file did not exist there or is not UTF-8 text.
+pub fn file_at(root: &Path, base: Option<&str>, rel: &str) -> Result<Option<String>, git2::Error> {
+    let repo = git2::Repository::discover(root)?;
+    let workdir = repo
+        .workdir()
+        .and_then(|w| w.canonicalize().ok())
+        .ok_or_else(|| git2::Error::from_str("no workdir"))?;
+    let index_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let prefix = index_root
+        .strip_prefix(&workdir)
+        .map_err(|_| git2::Error::from_str("index root is outside the repository"))?;
+    let tree = match base {
+        Some(b) => repo.revparse_single(b)?.peel_to_tree()?,
+        None => repo.head()?.peel_to_tree()?,
+    };
+    let entry = match tree.get_path(&prefix.join(rel)) {
+        Ok(e) => e,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let blob = entry.to_object(&repo)?.peel_to_blob()?;
+    Ok(std::str::from_utf8(blob.content()).ok().map(str::to_owned))
 }
 
 /// One held-out commit: what it touched, and whether it looks like a fix.
@@ -596,7 +624,16 @@ fn try_diff(root: &Path, base: Option<&str>) -> Result<DiffLines, git2::Error> {
         None,
         Some(&mut |delta, hunk| {
             if delta.status() == git2::Delta::Deleted {
-                return true; // nothing of the file is left to attribute a line to
+                // nothing of the file is left to attribute a line to, but which
+                // file it was is what the base comparison starts from
+                let old = delta.old_file().path().map(|p| workdir.join(p));
+                if let Some(rel) = old
+                    .as_deref()
+                    .and_then(|p| p.strip_prefix(&index_root).ok())
+                {
+                    out.removed.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+                return true;
             }
             let Some(p) = delta.new_file().path() else {
                 return true;
@@ -623,6 +660,8 @@ fn try_diff(root: &Path, base: Option<&str>) -> Result<DiffLines, git2::Error> {
         }),
         None,
     )?;
+    out.removed.sort_unstable();
+    out.removed.dedup();
     Ok(out)
 }
 
@@ -1275,6 +1314,26 @@ mod tests {
         let changed = diff_lines(dir.path(), None).unwrap();
         assert!(changed.added.is_empty(), "{changed:?}");
         assert_eq!(changed.deleted.get("a.ts"), Some(&vec![(1, 1)]));
+    }
+
+    /// The base comparison reads a file as `HEAD` has it, and learns of files the
+    /// working tree deleted outright (#196).
+    #[test]
+    fn file_at_reads_the_base_and_a_deleted_file_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        commit(&repo, 0, &["a.ts", "b.ts"]);
+        std::fs::write(dir.path().join("a.ts"), "edited\n").unwrap();
+        std::fs::remove_file(dir.path().join("b.ts")).unwrap();
+
+        assert_eq!(
+            file_at(dir.path(), None, "a.ts").unwrap().as_deref(),
+            Some("v0\n"),
+            "the base, not the working tree"
+        );
+        assert_eq!(file_at(dir.path(), None, "nope.ts").unwrap(), None);
+        let changed = diff_lines(dir.path(), None).unwrap();
+        assert_eq!(changed.removed, ["b.ts"]);
     }
 
     #[test]
