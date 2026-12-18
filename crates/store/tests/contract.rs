@@ -260,6 +260,60 @@ fn owner_dot_member_finds_a_member_inside_its_owner() {
     }
 }
 
+/// A Rust method lives in an `impl` block, outside its struct's span, and is
+/// qualified `Arms::load`. The dotted form agents type for every language found
+/// nothing, though the docs say either works; and a field sharing a method's name
+/// hid the method (#169).
+#[test]
+fn dotted_and_path_forms_find_the_same_rust_members() {
+    use store::{InMemoryGraph, Match};
+
+    let arms = spanned(node("stats.rs", "Arms", NodeKind::Class), 1, 4);
+    let mut load = spanned(node("stats.rs", "load", NodeKind::Method), 10, 20);
+    load.qualified_name = "Arms::load".to_owned();
+    load.id = SymbolId::of("stats.rs", "Arms::load");
+    let mut other = spanned(node("stats.rs", "load", NodeKind::Method), 30, 35);
+    other.qualified_name = "Cache::load".to_owned();
+    other.id = SymbolId::of("stats.rs", "Cache::load");
+    let graph = InMemoryGraph::from_parts(vec![arms, load.clone(), other], Vec::new());
+
+    for query in ["Arms.load", "Arms::load"] {
+        let (hit, how) = graph.lookup(query).expect(query);
+        assert_eq!(how, Match::Exact, "{query}");
+        assert_eq!(
+            hit.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![load.id],
+            "{query}: only the load on Arms"
+        );
+    }
+
+    let mut field = spanned(node("graph.rs", "edges", NodeKind::Field), 2, 2);
+    field.qualified_name = "Graph.edges".to_owned();
+    field.id = SymbolId::of("graph.rs", "Graph.edges");
+    let mut getter = spanned(node("graph.rs", "edges", NodeKind::Method), 8, 10);
+    getter.qualified_name = "Graph::edges".to_owned();
+    getter.id = SymbolId::of("graph.rs", "Graph::edges");
+    let mut variant_field = spanned(node("kind.rs", "path", NodeKind::Field), 3, 3);
+    variant_field.qualified_name = "Kind::Route.path".to_owned();
+    variant_field.id = SymbolId::of("kind.rs", "Kind::Route.path");
+    let graph = InMemoryGraph::from_parts(
+        vec![field.clone(), getter.clone(), variant_field.clone()],
+        Vec::new(),
+    );
+    for query in ["Graph.edges", "Graph::edges"] {
+        let (hit, how) = graph.lookup(query).expect(query);
+        assert_eq!(how, Match::Exact, "{query}");
+        assert_eq!(
+            hit.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![field.id, getter.id],
+            "{query}: the field and the method"
+        );
+    }
+    let (hit, how) = graph.lookup("Route.path").expect("variant field");
+    assert_eq!(how, Match::QualifiedSuffix);
+    assert_eq!(hit[0].id, variant_field.id);
+}
+
 /// Unresolved records ride with the graph they were resolved from: `load` hands
 /// them back, and the next index replaces them rather than adding to them
 /// (#195, #197).
