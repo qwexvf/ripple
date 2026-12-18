@@ -278,7 +278,9 @@ Edge kinds surfaced: `Calls`, `Imports`, `ChangesWith`, `GraphqlCall`, `DbQuery`
 `--in` on a type (a class, a struct, an Elixir module) also lists callers of its members
 from outside the type, each marked `→ member`, since code reaches a module by calling its
 functions. A name can be given as `Owner.member` or `Owner::member` when the member's own
-name is ambiguous.
+name is ambiguous. The two separators are interchangeable in every language: `Arms.load`
+finds the Rust method `Arms::load`, and a Rust field and method sharing a name are both
+returned.
 
 `--json` prints one object, `{direction, lookup, shown, total, neighbors}`, however many
 symbols the name matched. Each row names the matched symbol it answers about in `target` /

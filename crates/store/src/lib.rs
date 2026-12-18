@@ -658,7 +658,7 @@ impl InMemoryGraph {
     /// Returns which rule fired so a caller can say so — a substring hit is a guess
     /// worth showing, not a silent answer. `None` when nothing matched at all.
     pub fn lookup(&self, query: &str) -> Option<(Vec<&Node>, Match)> {
-        let exact = self.find_by_name(query);
+        let exact = self.exact(query);
         if !exact.is_empty() {
             return Some((exact, Match::Exact));
         }
@@ -681,11 +681,33 @@ impl InMemoryGraph {
         (!substring.is_empty()).then_some((substring, Match::Substring))
     }
 
+    /// Nodes named `query`, with `.` and `::` read as the same separator: adapters
+    /// pick one per language, and an agent types the dotted form everywhere. Rust
+    /// qualifies a field `Graph.edges` and a method `Graph::edges`, so an exact
+    /// match on the spelling returned the field alone, with no callers (#169).
+    fn exact(&self, query: &str) -> Vec<&Node> {
+        let mut found = self.find_by_name(query);
+        if !query.contains("::") && !query.contains('.') {
+            return found;
+        }
+        let wanted = query.replace("::", ".");
+        found.extend(self.matching(|n| {
+            n.qualified_name != query && n.qualified_name.replace("::", ".") == wanted
+        }));
+        found.sort_by_key(|n| (n.module_path.clone(), n.span.start_line, n.id));
+        found.dedup_by_key(|n| n.id);
+        found
+    }
+
     /// `Owner.member` / `Owner::member` where the member's own qualified name does not
     /// say its owner: an Elixir function is stored as `changeset` inside the module
     /// `FiveNoobs.Events.Event`, so `Event.changeset` found nothing (#148). The owner
     /// matches exactly or as a qualified suffix; the member is any definition of that
     /// name inside the owner's span.
+    ///
+    /// Or a qualified name ending in `owner` and `member` with either separator:
+    /// `Route.path` for the variant field `Kind::Route.path`. A Rust method sits in
+    /// an `impl` block, outside its struct's span, so the span rule misses it (#169).
     fn owner_member(&self, query: &str) -> Vec<&Node> {
         let split = query
             .rfind("::")
@@ -706,7 +728,14 @@ impl InMemoryGraph {
             .flat_map(|o| self.members_of(o))
             .filter(|n| n.name == member)
             .collect();
-        found.sort_by_key(|n| (n.module_path.clone(), n.span.start_line));
+        let wanted = format!("{owner}.{member}").replace("::", ".");
+        found.extend(self.matching(|n| {
+            let q = n.qualified_name.replace("::", ".");
+            q == wanted || q.ends_with(&format!(".{wanted}"))
+        }));
+        // the id breaks ties so both copies of a node found by both rules sit
+        // together for dedup
+        found.sort_by_key(|n| (n.module_path.clone(), n.span.start_line, n.id));
         found.dedup_by_key(|n| n.id);
         found
     }
