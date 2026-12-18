@@ -12,7 +12,7 @@
 //! this module compiling until the field is named here, which changes the shape
 //! string, which invalidates the cache. Nobody has to remember anything.
 
-use crate::{BindRec, FileExtract, ImportRec, Receiver, ReexportRec, RefKind, RefRec};
+use crate::{BindRec, FileExtract, ImportRec, Receiver, ReexportRec, RefKind, RefRec, SigRec};
 use ir::{Node, NodeKind, RiskScores, RouteKey, Segment, Span, SymbolId, Transport};
 use lang::cross::{
     Consumes, CrossFacts, GqlFragment, GqlOp, GqlSpread, GraphqlFacts, HandlerRef, Provides,
@@ -139,6 +139,15 @@ fn canonical() -> FileExtract {
             receiver: Some(Receiver::Ident("r".to_owned())),
             qualifier: Some("q".to_owned()),
             value: false,
+            args: Some(1),
+        }],
+        signatures: vec![SigRec {
+            def: SymbolId::of("m", "n"),
+            signature: lang::arity::Signature {
+                params: "(a)".to_owned(),
+                min: 1,
+                max: Some(1),
+            },
         }],
         bindings: vec![BindRec {
             name: "n".to_owned(),

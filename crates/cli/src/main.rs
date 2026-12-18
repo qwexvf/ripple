@@ -3,6 +3,7 @@
 //!   ripple index <path>            M1: build graph → .ripple/graph.redb
 //!   ripple neighbors <symbol>      M1: traverse the persisted graph
 
+mod basediff;
 mod daemon;
 mod payload;
 mod riskeval;
@@ -1286,6 +1287,85 @@ fn namespaced(tag: &str, diff: overlay::DiffLines) -> overlay::DiffLines {
     overlay::DiffLines {
         added: rekey(diff.added),
         deleted: rekey(diff.deleted),
+        removed: diff
+            .removed
+            .iter()
+            .map(|p| resolve::namespace(tag, p))
+            .collect(),
+    }
+}
+
+/// The comparison with each touched file's base version, or `None` with the
+/// reason on stderr: review still answers when a base cannot be parsed.
+fn compare_with_base(inputs: &basediff::Inputs) -> Option<basediff::BaseDiff> {
+    match basediff::compare(inputs) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("⚠ base comparison skipped: {e:#}");
+            None
+        }
+    }
+}
+
+/// Human lines for the base comparison, most consequential first.
+fn print_base_diff(graph: &InMemoryGraph, d: &basediff::BaseDiff) {
+    let holder = |s: &basediff::Site| {
+        let name = graph.get(s.caller).map(|n| n.name.as_str()).unwrap_or("?");
+        format!("{}:{} ({name})", s.module, s.line)
+    };
+    let referenced: Vec<&basediff::Deleted> =
+        d.deleted.iter().filter(|x| !x.callers.is_empty()).collect();
+    if !referenced.is_empty() {
+        println!("\n⚠ deleted but still referenced ({}):", referenced.len());
+        for x in referenced.iter().take(8) {
+            let sites: Vec<String> = x.callers.iter().take(4).map(holder).collect();
+            println!(
+                "  {} ({}:{})  ← {} reference(s): {}",
+                x.def.name,
+                x.def.module_path,
+                x.def.span.start_line,
+                x.callers.len(),
+                sites.join(", ")
+            );
+        }
+    }
+    if !d.arity.is_empty() {
+        println!(
+            "\n⚠ calls that fit the old signature and not the new ({}):",
+            d.arity.len()
+        );
+        for x in d.arity.iter().take(8) {
+            println!(
+                "  {} passes {} to {}{}, which took {}",
+                holder(&x.site),
+                x.args,
+                x.def.name,
+                x.new.params,
+                x.old.params
+            );
+        }
+    }
+    if !d.signatures.is_empty() {
+        println!("\nsignature changed ({}):", d.signatures.len());
+        for x in d.signatures.iter().take(8) {
+            println!(
+                "  {} ({}:{})  {} → {}, {} caller(s) outside the diff",
+                x.def.name,
+                x.def.module_path,
+                x.def.span.start_line,
+                x.old.params,
+                x.new.params,
+                x.callers_outside.len()
+            );
+        }
+    }
+    if !d.calls.is_empty() {
+        println!("\ncalls changed ({}):", d.calls.len());
+        for x in d.calls.iter().take(8) {
+            let mut parts: Vec<String> = x.gained.iter().map(|n| format!("+{n}")).collect();
+            parts.extend(x.lost.iter().map(|n| format!("-{n}")));
+            println!("  {}: {}", x.def.name, parts.join(" "));
+        }
     }
 }
 
@@ -3469,10 +3549,8 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
             let store = RedbStore::open(db_path(root).map_err(|e| e.to_string())?);
             let tag = root_tag(&store, root).map_err(|e| e.to_string())?;
             let base = str_arg("base");
-            let changed = namespaced(
-                &tag,
-                diff_or_explain(root, base.as_deref()).map_err(|e| format!("{e:#}"))?,
-            );
+            let raw = diff_or_explain(root, base.as_deref()).map_err(|e| format!("{e:#}"))?;
+            let changed = namespaced(&tag, raw.clone());
             let r = query::review_focus(
                 graph,
                 &changed.added,
@@ -3480,7 +3558,23 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 usize_arg("budget", 15),
                 &tag,
             );
-            Ok(review_payload(&r, &commit_counts(root, &tag), graph))
+            let load_cache = || store.read_extracts().unwrap_or_default();
+            // the session's graph is the persisted index, so it still holds the
+            // edges into whatever the working tree deleted
+            let based = compare_with_base(&basediff::Inputs {
+                root,
+                tag: &tag,
+                base: base.as_deref(),
+                diff: &raw,
+                current: graph,
+                prior: None,
+                cache: &load_cache,
+            });
+            let mut doc = review_payload(&r, &commit_counts(root, &tag), graph);
+            doc["base_diff"] = based
+                .as_ref()
+                .map_or(Value::Null, |d| payload::base_diff(graph, d));
+            Ok(doc)
         }
         "neighbors" => {
             let sym = str_arg("symbol").ok_or("symbol required")?;
@@ -3561,12 +3655,14 @@ fn cmd_review(args: &[String]) -> Result<()> {
     // a multi-root index stores tag-prefixed module paths, and review compares the
     // diff's paths to them by equality — unnamespaced, every match silently missed
     let tag = root_tag(&store, &root)?;
-    let changed = namespaced(&tag, diff_or_explain(&root, base.map(String::as_str))?);
+    let raw = diff_or_explain(&root, base.map(String::as_str))?;
+    let changed = namespaced(&tag, raw.clone());
     if changed.is_empty() {
         println!("no changes to review (vs {})", base.map_or("HEAD", |s| s));
         return Ok(());
     }
-    let mut graph = load_current(&store, &root, args.iter().any(|a| a == "--sync"))?;
+    let sync = args.iter().any(|a| a == "--sync");
+    let mut graph = load_current(&store, &root, sync)?;
     let files: HashSet<&str> = changed
         .added
         .keys()
@@ -3582,16 +3678,27 @@ fn cmd_review(args: &[String]) -> Result<()> {
     let r = query::review_focus(&graph, &changed.added, &changed.deleted, budget, &tag);
     // the spans a diff is attributed to come from the index, so an index older
     // than the edits attributes changed lines to whatever used to be there
-    if !args.iter().any(|a| a == "--sync") {
+    if !sync {
         warn_if_stale(&store, &files);
     }
+    let load_prior = || store.load().ok();
+    let load_cache = || store.read_extracts().unwrap_or_default();
+    let based = compare_with_base(&basediff::Inputs {
+        root: &root,
+        tag: &tag,
+        base: base.map(String::as_str),
+        diff: &raw,
+        current: &graph,
+        prior: sync.then_some(&load_prior as &dyn Fn() -> Option<InMemoryGraph>),
+        cache: &load_cache,
+    });
 
     if json {
-        let doc = json_answer(
-            &store,
-            review_payload(&r, &commit_counts(&root, &tag), &graph),
-            args.iter().any(|a| a == "--sync"),
-        );
+        let mut payload = review_payload(&r, &commit_counts(&root, &tag), &graph);
+        payload["base_diff"] = based
+            .as_ref()
+            .map_or(Value::Null, |d| payload::base_diff(&graph, d));
+        let doc = json_answer(&store, payload, sync);
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
         let cut = r.total.saturating_sub(r.focus.len());
@@ -3634,6 +3741,9 @@ fn cmd_review(args: &[String]) -> Result<()> {
                     t.depth, t.node.name, t.node.module_path, t.node.span.start_line
                 );
             }
+        }
+        if let Some(d) = &based {
+            print_base_diff(&graph, d);
         }
         if !r.dangling.is_empty() {
             println!("\n⚠ references to names their in-repo target does not define:");

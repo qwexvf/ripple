@@ -76,7 +76,7 @@ Every tool also accepts `root` (see above); it is left out of the table below.
 | `locate` | `task` | `budget` (10) | "Where do I start for this task?" Plain-words task in, ranked starting symbols across every repo out — each with why it matched and a blast-radius preview. **Call this first for an implement/feature task** |
 | `search` | `query` | `limit` (30) | Find symbols and files by substring. **Call this first to disambiguate a known name** — the other tools want exact names |
 | `impact` | `symbol` or `symbols` | `in_file`, `budget` (20) | Risk-ranked blast radius across languages and services. Several symbols model one change |
-| `review_focus` | — | `base`, `budget` | Rank the symbols in a diff by review priority. No `base` means working tree vs `HEAD` |
+| `review_focus` | — | `base`, `budget` | Rank the symbols in a diff by review priority. No `base` means working tree vs `HEAD`. `base_diff` names deleted symbols still referenced, changed signatures and calls that no longer fit them |
 | `neighbors` | `symbol` | `in_file`, `direction` (`in`/`out`, default `out`), `depth`, `limit` (50) | One hop of callers/importers or callees/imports |
 | `risk` | `target` | `limit` (50) | Churn, bug-density, ownership, and the composite for a symbol or file |
 | `path` | `from`, `to` | `depth` (6), `limit` (3) | How does A reach B? Shortest routes first, with the product of edge confidences |
