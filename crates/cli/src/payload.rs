@@ -117,7 +117,22 @@ pub(crate) fn impact(graph: &InMemoryGraph, imp: &query::Impact, lookups: Vec<Va
         "total": imp.reached,
         "reached": imp.reached,
         "hits": hits,
+        "tests_to_run": tests_to_run(&imp.tests),
     })
+}
+
+/// How many tests a `tests_to_run` list shows before it reports a cut.
+const TESTS_SHOWN: usize = 20;
+
+/// A test that reaches a change, and how far away it is.
+pub(crate) fn test_row(t: &query::TestHit) -> Value {
+    row(&t.node, json!({ "depth": t.depth }))
+}
+
+/// The tests to run after a change, nearest first, with the cut reported (#192).
+pub(crate) fn tests_to_run(tests: &[query::TestHit]) -> Value {
+    let shown: Vec<Value> = tests.iter().take(TESTS_SHOWN).map(test_row).collect();
+    json!({ "shown": shown.len(), "total": tests.len(), "tests": shown })
 }
 
 /// One hop (or `depth` hops) of callers or callees for every matched symbol.

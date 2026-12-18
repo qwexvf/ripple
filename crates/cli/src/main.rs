@@ -870,6 +870,24 @@ fn cmd_impact(args: &[String]) -> Result<()> {
         for h in hits {
             println!("{}", impact_line(h));
         }
+        if !result.tests.is_empty() {
+            let names: Vec<String> = result
+                .tests
+                .iter()
+                .take(5)
+                .map(|t| format!("{} d{}", t.node.name, t.depth))
+                .collect();
+            let more = result.tests.len().saturating_sub(names.len());
+            println!(
+                "tests that reach it: {}{}",
+                names.join(", "),
+                if more > 0 {
+                    format!(", … {more} more")
+                } else {
+                    String::new()
+                }
+            );
+        }
     }
     Ok(())
 }
@@ -1201,13 +1219,17 @@ fn review_payload(r: &query::ReviewResult) -> Value {
             "priority": f.review_priority, "downstream": f.downstream,
             "changed_lines": f.changed_lines,
             "reasons": f.reasons,
+            "tests": f.coverage.as_str(),
+            "nearest_test": f.nearest_test.as_ref().map(payload::test_row),
         }))).collect::<Vec<_>>(),
         // without `total` a caller reads focus.len() as the size of the diff (#41)
         "total": r.total,
         "missing_cochange": r.missing_cochange.iter().map(|n| &n.module_path).collect::<Vec<_>>(),
-        "untested": r.untested.iter().map(|n| &n.name).collect::<Vec<_>>(),
+        // rows, not bare names: three `constructor_names` could not be told apart
+        "untested": r.untested.iter().map(|n| Value::Object(payload::symbol_fields(n))).collect::<Vec<_>>(),
         // and without this it cannot tell "nothing untested" from "cannot tell" (#36)
         "untested_known": r.tests_known,
+        "tests_to_run": payload::tests_to_run(&r.tests_to_run),
     })
 }
 
@@ -3554,6 +3576,18 @@ fn cmd_review(args: &[String]) -> Result<()> {
                 }
             );
         }
+        if !r.tests_to_run.is_empty() {
+            println!(
+                "\ntests that reach this change ({}), nearest first:",
+                r.tests_to_run.len()
+            );
+            for t in r.tests_to_run.iter().take(8) {
+                println!(
+                    "  d{} {} ({}:{})",
+                    t.depth, t.node.name, t.node.module_path, t.node.span.start_line
+                );
+            }
+        }
         if !r.missing_cochange.is_empty() {
             println!("\n⚠ expected co-changes absent (usually changed together):");
             for n in r.missing_cochange.iter().take(8) {
@@ -4232,15 +4266,18 @@ mod tests {
         let node = named("changed", "a.ts");
         let r = query::ReviewResult {
             focus: vec![query::FocusItem {
-                node,
+                node: node.clone(),
                 review_priority: 1.5,
                 downstream: 2,
                 changed_lines: 7,
                 reasons: vec!["untested".into()],
+                coverage: query::Coverage::None,
+                nearest_test: None,
             }],
             total: 9,
             missing_cochange: Vec::new(),
-            untested: Vec::new(),
+            untested: vec![node],
+            tests_to_run: Vec::new(),
             tests_known: true,
         };
         let v = review_payload(&r);
@@ -4248,6 +4285,12 @@ mod tests {
         assert_eq!(v["untested_known"], true, "tested vs unknowable (#36)");
         assert_eq!(v["focus"][0]["changed_lines"], 7);
         assert_eq!(v["focus"][0]["symbol"], "changed");
+        assert_eq!(v["focus"][0]["tests"], "none");
+        assert_eq!(
+            v["untested"][0]["module"], "a.ts",
+            "a row, not a bare name (#192)"
+        );
+        assert_eq!(v["tests_to_run"]["total"], 0);
     }
 
     /// A renamed function kept answering with a 0.95 next to it, because nothing

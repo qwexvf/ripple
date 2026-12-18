@@ -38,6 +38,41 @@ pub struct Impact {
     /// How many nodes the diffusion actually reached, before the budget cut.
     /// Reported so a truncated answer never looks like a complete one.
     pub reached: usize,
+    /// Every test the diffusion reached, nearest first, before the budget cut:
+    /// the tests to run after making this change (#192).
+    pub tests: Vec<TestHit>,
+}
+
+/// A test that reaches a changed symbol, and how many hops away it is.
+#[derive(Clone)]
+pub struct TestHit {
+    pub node: Node,
+    pub depth: usize,
+}
+
+/// How the tests reach a changed symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    /// A test exercises the symbol itself.
+    Direct,
+    /// Tests reach it only through other code.
+    Transitive,
+    /// No test reaches it within the diffusion.
+    None,
+    /// The graph has no tests to judge by (#36).
+    Unknown,
+}
+
+impl Coverage {
+    /// The word a payload carries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Coverage::Direct => "direct",
+            Coverage::Transitive => "transitive",
+            Coverage::None => "none",
+            Coverage::Unknown => "unknown",
+        }
+    }
 }
 
 /// Per-hop decay: distant dependents matter less.
@@ -139,8 +174,23 @@ pub fn impact(graph: &InMemoryGraph, seeds: &[SymbolId], budget: usize) -> Impac
             .then(a.node.id.0.cmp(&b.node.id.0)) // stable tie-break
     });
     let reached = hits.len();
+    // collected before the cut: a budget sized for dependents must not decide
+    // which tests the caller is told to run
+    let mut tests: Vec<TestHit> = hits
+        .iter()
+        .filter(|h| is_test_side(graph, h.node.id))
+        .map(|h| TestHit {
+            node: h.node.clone(),
+            depth: h.depth,
+        })
+        .collect();
+    tests.sort_by(|a, b| a.depth.cmp(&b.depth).then(a.node.id.0.cmp(&b.node.id.0)));
     hits.truncate(budget);
-    Impact { hits, reached }
+    Impact {
+        hits,
+        reached,
+        tests,
+    }
 }
 
 /// Is this symbol part of the test side — something with a `Tests` edge going out?
@@ -303,6 +353,10 @@ pub struct FocusItem {
     /// lines of this symbol the diff touched
     pub changed_lines: u32,
     pub reasons: Vec<String>,
+    /// How the tests reach this symbol.
+    pub coverage: Coverage,
+    /// The nearest test that reaches it, when one does.
+    pub nearest_test: Option<TestHit>,
 }
 
 pub struct ReviewResult {
@@ -313,8 +367,13 @@ pub struct ReviewResult {
     /// files that historically co-change with a changed file but are absent here
     /// (CodeScene's "absence of expected change" bug smell)
     pub missing_cochange: Vec<Node>,
-    /// changed symbols with no test edge
+    /// changed symbols no test reaches. A symbol tested only through its callers
+    /// is not here: "no direct test" read as "untested" when nearly every test
+    /// reaches code through a public entry point (#192).
     pub untested: Vec<Node>,
+    /// The tests that reach any changed symbol, nearest first, deduplicated:
+    /// what to run before trusting the change.
+    pub tests_to_run: Vec<TestHit>,
     /// whether this graph knows about tests at all. False means `untested` is
     /// empty because nothing could be determined, not because everything is
     /// covered — the two read identically otherwise (#36).
@@ -467,6 +526,7 @@ pub fn review_focus(
 
     let mut focus = Vec::new();
     let mut untested = Vec::new();
+    let mut to_run: HashMap<SymbolId, TestHit> = HashMap::new();
     for sym in &changed_syms {
         // unbounded on purpose: the diffusion already stops itself at EPSILON, so
         // this is the true blast radius, not a 200-capped sample of it. A budget
@@ -505,9 +565,34 @@ pub fn review_focus(
         if changed_lines > 0 {
             reasons.push(format!("{changed_lines} lines changed"));
         }
-        if tests_known && !has_test_edge(graph, sym.id) {
-            reasons.push("untested".into());
-            untested.push(sym.clone());
+        for t in &imp.tests {
+            let nearer = to_run
+                .get(&t.node.id)
+                .is_none_or(|have| t.depth < have.depth);
+            if nearer {
+                to_run.insert(t.node.id, t.clone());
+            }
+        }
+        let nearest_test = imp.tests.first().cloned();
+        let coverage = if !tests_known {
+            Coverage::Unknown
+        } else if has_test_edge(graph, sym.id) {
+            Coverage::Direct
+        } else if nearest_test.is_some() {
+            Coverage::Transitive
+        } else {
+            Coverage::None
+        };
+        match (coverage, &nearest_test) {
+            (Coverage::None, _) => {
+                reasons.push("untested".into());
+                untested.push(sym.clone());
+            }
+            (Coverage::Transitive, Some(t)) => reasons.push(format!(
+                "no direct test (nearest: {}, depth {})",
+                t.node.name, t.depth
+            )),
+            _ => {}
         }
 
         focus.push(FocusItem {
@@ -516,8 +601,12 @@ pub fn review_focus(
             downstream,
             changed_lines,
             reasons,
+            coverage,
+            nearest_test,
         });
     }
+    let mut tests_to_run: Vec<TestHit> = to_run.into_values().collect();
+    tests_to_run.sort_by(|a, b| a.depth.cmp(&b.depth).then(a.node.id.0.cmp(&b.node.id.0)));
     focus.sort_by(|a, b| {
         b.review_priority
             .total_cmp(&a.review_priority)
@@ -552,6 +641,7 @@ pub fn review_focus(
         total,
         missing_cochange: missing,
         untested,
+        tests_to_run,
         tests_known,
     }
 }
@@ -1295,6 +1385,55 @@ mod tests {
             );
             assert_eq!(r.focus[0].changed_lines, 1);
         }
+    }
+
+    /// A symbol only reached by tests through its caller is covered, not
+    /// "untested"; the old label read a missing direct edge as missing coverage
+    /// (#192). The test that reaches it is named, and listed to run.
+    #[test]
+    fn coverage_follows_tests_through_callers() {
+        let at = |name: &str, line: u32| {
+            let mut n = node("lib.rs", name);
+            (n.span.start_line, n.span.end_line) = (line, line + 5);
+            n
+        };
+        let (inner, outer, lonely) = (at("credit", 1), at("build", 11), at("lonely", 21));
+        let mut t = node("tests/build.rs", "builds_a_graph");
+        t.is_test = true;
+        let graph = InMemoryGraph::from_parts(
+            vec![inner.clone(), outer.clone(), lonely.clone(), t.clone()],
+            vec![
+                calls(&outer, &inner),
+                edge(&t, &outer, EdgeKind::Tests, 1.0),
+                calls(&t, &outer),
+            ],
+        );
+        let changed = HashMap::from([("lib.rs".to_owned(), vec![(1, 30)])]);
+        let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
+        let of = |name: &str| r.focus.iter().find(|f| f.node.name == name).unwrap();
+
+        assert_eq!(of("build").coverage, Coverage::Direct);
+        assert_eq!(of("credit").coverage, Coverage::Transitive);
+        assert_eq!(
+            of("credit")
+                .nearest_test
+                .as_ref()
+                .map(|t| (t.node.name.as_str(), t.depth)),
+            Some(("builds_a_graph", 2))
+        );
+        assert_eq!(of("lonely").coverage, Coverage::None);
+        let untested: Vec<&str> = r.untested.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(untested, vec!["lonely"]);
+        let run: Vec<(&str, usize)> = r
+            .tests_to_run
+            .iter()
+            .map(|t| (t.node.name.as_str(), t.depth))
+            .collect();
+        assert_eq!(
+            run,
+            vec![("builds_a_graph", 1)],
+            "deduplicated at its nearest"
+        );
     }
 
     /// One repository's tests used to answer for another's: `tests_known` scanned

@@ -200,7 +200,15 @@ range (`file:start-end`), which is the hunk to open. Each changed line is credit
 it, so adding a method reports the method, not also the class around it; a container is
 listed only for lines none of its members cover, and the file itself only for top-level
 lines (imports, module statements). A hunk that only deletes lines changes the symbol around the gap
-it leaves, and its deleted lines count as that symbol's changed lines. A base git cannot resolve is an error naming
+it leaves, and its deleted lines count as that symbol's changed lines.
+
+Each row says how the tests reach the symbol: `tests` is `direct` (a test exercises it),
+`transitive` (tests reach it only through other code, with the nearest one in
+`nearest_test`), `none`, or `unknown` when the repository has no tests ripple can see. Only
+`none` is flagged `untested`: most tests reach code through a public entry point, and "no
+direct test" is not "untested". `tests_to_run` lists every test that reaches any changed
+symbol, nearest first, with `shown` and `total`. `impact` carries the same list for the
+symbol you asked about, and the human output ends with it. A base git cannot resolve is an error naming
 it, never an empty review: a typo used to print "no changes to review" and exit 0.
 
 ## `ripple neighbors <symbol>`
