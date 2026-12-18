@@ -635,6 +635,40 @@ fn rust_method_calls_reach_their_methods() {
     );
 }
 
+/// A `macro_rules!` macro is a symbol, and a call in its template belongs to it.
+/// With no definition around the template, its calls fell back to the file node:
+/// axum's `into_response.rs` had 176 `Calls` edges from the file itself (#177, #178).
+#[test]
+fn a_call_in_a_macro_template_belongs_to_the_macro() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"m\"\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        "pub fn emit(x: u32) -> u32 {\n    x\n}\n\n\
+         macro_rules! log_it {\n    ($x:expr) => {\n        emit($x)\n    };\n}\n\n\
+         pub fn uses() -> u32 {\n    log_it!(1)\n}\n",
+    )
+    .unwrap();
+
+    let r = resolve::build(tmp.path()).unwrap();
+    let log_it = SymbolId::of("src/lib.rs", "log_it");
+    let node = r
+        .nodes
+        .iter()
+        .find(|n| n.id == log_it)
+        .expect("the macro is a symbol");
+    assert_eq!(node.kind, NodeKind::Function);
+    assert_eq!((node.span.start_line, node.span.end_line), (5, 9));
+    let callers: Vec<SymbolId> = r
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls && e.dst == SymbolId::of("src/lib.rs", "emit"))
+        .map(|e| e.src)
+        .collect();
+    assert_eq!(callers, vec![log_it], "the template's call, not the file's");
+}
+
 /// A macro's arguments are a token tree, so a call that only ever happens inside
 /// `assert!`/`assert_eq!` produced no edge and review marked the function untested
 /// (#150).
