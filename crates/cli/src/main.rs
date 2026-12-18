@@ -384,6 +384,7 @@ fn index_project(roots: &[PathBuf], lsp_calls: Option<std::time::Duration>) -> R
     let (unmatched, unused) = (cross.unmatched_consumers, cross.unused_providers);
     let (endpoints, mounted) = (cross.endpoints, cross.mounted);
     let file_granular = cross.file_granular;
+    let unserved = std::mem::take(&mut cross.unserved);
     edges.append(&mut cross.edges);
 
     // stamp each handler with the route it serves, so `locate("login")` reaches the
@@ -444,7 +445,16 @@ fn index_project(roots: &[PathBuf], lsp_calls: Option<std::time::Duration>) -> R
     // one transaction: a crash between these three would leave the graph, the
     // extract cache and the roots describing different indexes
     ir::timing::step("write_index", || {
-        store.write_index(&nodes, &edges, &dangling, &indexed.files, &indexed.roots)
+        store.write_index(
+            &nodes,
+            &edges,
+            store::Unresolved {
+                dangling: &dangling,
+                unserved: &unserved,
+            },
+            &indexed.files,
+            &indexed.roots,
+        )
     })?;
     write_index_pointers(&roots[0], &indexed.roots)?;
     for (_, root) in &indexed.roots {
@@ -474,8 +484,19 @@ fn index_project(roots: &[PathBuf], lsp_calls: Option<std::time::Duration>) -> R
     // the cross-service diagnostics: a boundary convention nobody taught a detector
     // is invisible in the edge count but loud here (#32)
     if unmatched > 0 || unused > 0 {
+        // GraphQL misses are fields matched through the schema and stay a count;
+        // the rest are calls with a site. Saying one total and pointing at a list
+        // that holds a fraction of it reads as the list being cut.
+        let fields = unmatched.saturating_sub(unserved.len());
+        let listed = match (unserved.len(), fields) {
+            (0, _) => String::new(),
+            (n, 0) => format!(" (`ripple dangling` lists the {n} call(s))"),
+            (n, f) => {
+                format!(" ({f} GraphQL field(s); `ripple dangling` lists the other {n} call(s))")
+            }
+        };
         summary.push_str(&format!(
-            "\n  cross-service: {unmatched} consumer selection(s) matched no provider, \
+            "\n  cross-service: {unmatched} consumer selection(s) matched no provider{listed}, \
              {unused} provider key(s) nothing consumes"
         ));
     }
@@ -1246,6 +1267,7 @@ fn review_payload(
         "untested_known": r.tests_known,
         "tests_to_run": payload::tests_to_run(&r.tests_to_run),
         "dangling": payload::dangling(graph, &r.dangling.iter().collect::<Vec<_>>(), usize::MAX),
+        "unserved": payload::unserved(graph, &r.unserved, usize::MAX),
     })
 }
 
@@ -1313,6 +1335,30 @@ fn print_base_diff(graph: &InMemoryGraph, d: &basediff::BaseDiff) {
         let name = graph.get(s.caller).map(|n| n.name.as_str()).unwrap_or("?");
         format!("{}:{} ({name})", s.module, s.line)
     };
+    if !d.removed_routes.is_empty() {
+        println!(
+            "\n⚠ routes the diff removed that are still called ({}):",
+            d.removed_routes.len()
+        );
+        for x in d.removed_routes.iter().take(8) {
+            let sites: Vec<String> = x.consumers.iter().take(4).map(holder).collect();
+            println!(
+                "  {} (was served in {})  ← {}",
+                x.key,
+                x.module,
+                sites.join(", ")
+            );
+        }
+    }
+    if !d.new_unserved.is_empty() {
+        println!(
+            "\n⚠ new calls no indexed provider serves ({}):",
+            d.new_unserved.len()
+        );
+        for x in d.new_unserved.iter().take(8) {
+            println!("  {}  at {}", x.key, holder(&x.site));
+        }
+    }
     let referenced: Vec<&basediff::Deleted> =
         d.deleted.iter().filter(|x| !x.callers.is_empty()).collect();
     if !referenced.is_empty() {
@@ -1765,6 +1811,7 @@ fn verify_upgrade(
     // a server grades call edges; it says nothing about names that are missing
     let mut upgraded = InMemoryGraph::from_parts(nodes, outcome.edges);
     upgraded.set_dangling(graph.dangling().to_vec());
+    upgraded.set_unserved(graph.unserved().to_vec());
     Ok(upgraded)
 }
 
@@ -2328,6 +2375,7 @@ fn build_indexed_graph_incremental(
     overlay::score_structure(&mut nodes, &edges);
     let mut graph = InMemoryGraph::from_parts(nodes, edges);
     graph.set_dangling(dangling);
+    graph.set_unserved(cross.unserved);
     Ok(graph)
 }
 
@@ -3244,7 +3292,7 @@ fn mcp_tools() -> Value {
         },
         {
             "name": "dangling",
-            "description": "References to names their in-repo target does not define: an import of something the imported file neither defines nor re-exports, or a call through one. Most certain first, each with a confidence. A runtime error in dynamic languages that nothing else reports.",
+            "description": "References to names their in-repo target does not define: an import of something the imported file neither defines nor re-exports, or a call through one. Most certain first, each with a confidence. A runtime error in dynamic languages that nothing else reports. `unserved` lists cross-service calls (HTTP, RPC, pub/sub, tables) no indexed provider serves.",
             "inputSchema": obj(json!({
                 "budget": { "type": "integer", "description": "max rows (default 50)" }
             }), json!([]))
@@ -3621,8 +3669,11 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
             Ok(payload::paths(&routes, total, lookups))
         }
         "dangling" => {
+            let budget = usize_arg("budget", 50);
             let records = payload::dangling_ranked(graph);
-            Ok(payload::dangling(graph, &records, usize_arg("budget", 50)))
+            let mut doc = payload::dangling(graph, &records, budget);
+            doc["unserved"] = payload::unserved(graph, graph.unserved(), budget);
+            Ok(doc)
         }
         "explain_edge" => {
             let from = str_arg("from").ok_or("from required")?;
@@ -3745,6 +3796,12 @@ fn cmd_review(args: &[String]) -> Result<()> {
         if let Some(d) = &based {
             print_base_diff(&graph, d);
         }
+        if !r.unserved.is_empty() {
+            println!("\n⚠ cross-service calls in the diff no indexed provider serves:");
+            for u in r.unserved.iter().take(8) {
+                println!("  {} ({}:{})", u.key, u.module_path, u.line);
+            }
+        }
         if !r.dangling.is_empty() {
             println!("\n⚠ references to names their in-repo target does not define:");
             for d in r.dangling.iter().take(8) {
@@ -3784,8 +3841,29 @@ fn dangling_line(graph: &InMemoryGraph, d: &ir::Dangling) -> String {
     )
 }
 
+/// Cross-service calls nothing indexed serves, one line each.
+fn print_unserved(graph: &InMemoryGraph, calls: &[ir::Unserved], budget: usize) {
+    if calls.is_empty() {
+        return;
+    }
+    println!(
+        "cross-service calls no indexed provider serves ({} of {}):",
+        calls.len().min(budget),
+        calls.len()
+    );
+    for u in calls.iter().take(budget) {
+        let holder = graph
+            .get(u.src)
+            .map(|n| format!(" in {}", n.name))
+            .unwrap_or_default();
+        println!("  {} ({}:{}){holder}", u.key, u.module_path, u.line);
+    }
+    println!();
+}
+
 /// `ripple dangling`: every reference to a name its in-repo target does not
-/// define, most certain first (#195).
+/// define, most certain first (#195), after the cross-service calls nothing
+/// serves (#197).
 fn cmd_dangling(args: &[String]) -> Result<()> {
     let json = args.iter().any(|a| a == "--json");
     let root: PathBuf = flag_value(args, "--root").map_or_else(|| ".".into(), PathBuf::from);
@@ -3796,10 +3874,13 @@ fn cmd_dangling(args: &[String]) -> Result<()> {
     let graph = store.load()?;
     let records = payload::dangling_ranked(&graph);
     if json {
-        let doc = json_answer(&store, payload::dangling(&graph, &records, budget), false);
+        let mut doc = payload::dangling(&graph, &records, budget);
+        doc["unserved"] = payload::unserved(&graph, graph.unserved(), budget);
+        let doc = json_answer(&store, doc, false);
         println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
+    print_unserved(&graph, graph.unserved(), budget);
     if records.is_empty() {
         println!(
             "no dangling references: every import of an indexed file names something it defines"
@@ -4501,6 +4582,7 @@ mod tests {
             }],
             total: 9,
             dangling: Vec::new(),
+            unserved: Vec::new(),
             missing_cochange: Vec::new(),
             untested: vec![node],
             tests_to_run: Vec::new(),

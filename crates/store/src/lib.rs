@@ -3,7 +3,7 @@
 //! SQL/disk. v0/M1 backend: `redb` (pure-Rust KV). `SamyamaStore` lands in M3.
 
 use anyhow::{Context, Result};
-use ir::{Dangling, Edge, EdgeKind, Node, NodeKind, SymbolId};
+use ir::{Dangling, Edge, EdgeKind, Node, NodeKind, SymbolId, Unserved};
 use parse::CachedFile;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,8 @@ const ROOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("roots");
 /// References to names the indexed code does not define (#195). Derived by
 /// resolution like the edges, and replaced with them on every index.
 const DANGLING: TableDefinition<u64, &[u8]> = TableDefinition::new("dangling");
+/// Cross-service calls no indexed provider serves (#197), replaced on every index.
+const UNSERVED: TableDefinition<u64, &[u8]> = TableDefinition::new("unserved");
 /// Path + content hash per indexed file. The same facts as the head of an
 /// `extracts` row, kept apart so a query can ask "is this answer still true?"
 /// without deserializing every AST record in the repo.
@@ -39,7 +41,7 @@ const SHAPE: TableDefinition<&str, &str> = TableDefinition::new("extract_shape")
 /// Also persists the per-file extract cache for incremental re-indexing.
 pub trait GraphStore {
     fn write(&mut self, nodes: &[Node], edges: &[Edge]) -> Result<()>;
-    /// Persist graph, dangling records, extract cache and roots as one unit.
+    /// Persist graph, unresolved records, extract cache and roots as one unit.
     ///
     /// Indexing produces all three from the same pass, so they must land or fail
     /// together: written separately, a crash in between leaves a graph whose cache
@@ -48,7 +50,7 @@ pub trait GraphStore {
         &mut self,
         nodes: &[Node],
         edges: &[Edge],
-        dangling: &[Dangling],
+        unresolved: Unresolved<'_>,
         files: &[CachedFile],
         roots: &[(String, PathBuf)],
     ) -> Result<()>;
@@ -249,14 +251,43 @@ fn shape_matches(rtx: &redb::ReadTransaction) -> bool {
     matches!(t.get("extract"), Ok(Some(v)) if v.value() == parse::extract_cache_key())
 }
 
-fn put_dangling(wtx: &redb::WriteTransaction, dangling: &[Dangling]) -> Result<()> {
-    let _ = wtx.delete_table(DANGLING);
-    let mut t = wtx.open_table(DANGLING)?;
-    for (i, d) in dangling.iter().enumerate() {
-        let bytes = serde_json::to_vec(d)?;
+/// What resolution could not link, written beside the edges it was derived with.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unresolved<'a> {
+    pub dangling: &'a [Dangling],
+    pub unserved: &'a [Unserved],
+}
+
+fn put_records<T: Serialize>(
+    wtx: &redb::WriteTransaction,
+    table: TableDefinition<'static, u64, &'static [u8]>,
+    records: &[T],
+) -> Result<()> {
+    let _ = wtx.delete_table(table);
+    let mut t = wtx.open_table(table)?;
+    for (i, r) in records.iter().enumerate() {
+        let bytes = serde_json::to_vec(r)?;
         t.insert(i as u64, bytes.as_slice())?;
     }
     Ok(())
+}
+
+/// Every row of a record table; absent (an index older than the table) reads as
+/// none, and a row an older schema wrote is skipped.
+fn read_records<T: serde::de::DeserializeOwned>(
+    rtx: &redb::ReadTransaction,
+    table: TableDefinition<'static, u64, &'static [u8]>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    if let Ok(t) = rtx.open_table(table) {
+        for row in t.iter()? {
+            let (_k, v) = row?;
+            if let Ok(r) = serde_json::from_slice::<T>(v.value()) {
+                out.push(r);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn put_roots(wtx: &redb::WriteTransaction, roots: &[(String, PathBuf)]) -> Result<()> {
@@ -282,14 +313,15 @@ impl GraphStore for RedbStore {
         &mut self,
         nodes: &[Node],
         edges: &[Edge],
-        dangling: &[Dangling],
+        unresolved: Unresolved<'_>,
         files: &[CachedFile],
         roots: &[(String, PathBuf)],
     ) -> Result<()> {
         let db = self.db()?;
         let wtx = db.begin_write()?;
         put_graph(&wtx, nodes, edges)?;
-        put_dangling(&wtx, dangling)?;
+        put_records(&wtx, DANGLING, unresolved.dangling)?;
+        put_records(&wtx, UNSERVED, unresolved.unserved)?;
         put_extracts(&wtx, files)?;
         put_roots(&wtx, roots)?;
         wtx.commit()?;
@@ -437,19 +469,9 @@ impl GraphStore for RedbStore {
                 edges.push(serde_json::from_slice::<Edge>(v.value())?);
             }
         }
-        // absent in an index written before dangling records existed, which reads
-        // as "none found", the same as a fresh index of clean code
-        let mut dangling = Vec::new();
-        if let Ok(t) = rtx.open_table(DANGLING) {
-            for row in t.iter()? {
-                let (_k, v) = row?;
-                if let Ok(d) = serde_json::from_slice::<Dangling>(v.value()) {
-                    dangling.push(d);
-                }
-            }
-        }
         let mut graph = InMemoryGraph::from_parts(nodes, edges);
-        graph.set_dangling(dangling);
+        graph.set_dangling(read_records(&rtx, DANGLING)?);
+        graph.set_unserved(read_records(&rtx, UNSERVED)?);
         Ok(graph)
     }
 }
@@ -520,6 +542,7 @@ pub struct InMemoryGraph {
     out: HashMap<SymbolId, Vec<Edge>>,
     inc: HashMap<SymbolId, Vec<Edge>>,
     dangling: Vec<Dangling>,
+    unserved: Vec<Unserved>,
 }
 
 impl InMemoryGraph {
@@ -539,6 +562,7 @@ impl InMemoryGraph {
             out,
             inc,
             dangling: Vec::new(),
+            unserved: Vec::new(),
         }
     }
 
@@ -550,6 +574,16 @@ impl InMemoryGraph {
     /// Attach the dangling-reference records resolution produced.
     pub fn set_dangling(&mut self, dangling: Vec<Dangling>) {
         self.dangling = dangling;
+    }
+
+    /// Cross-service calls no indexed provider serves (#197).
+    pub fn unserved(&self) -> &[Unserved] {
+        &self.unserved
+    }
+
+    /// Attach the unserved-call records cross-service linking produced.
+    pub fn set_unserved(&mut self, unserved: Vec<Unserved>) {
+        self.unserved = unserved;
     }
 
     pub fn node_count(&self) -> usize {

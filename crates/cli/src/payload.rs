@@ -445,6 +445,24 @@ pub(crate) fn dangling(graph: &InMemoryGraph, records: &[&ir::Dangling], limit: 
     json!({ "shown": rows.len(), "total": records.len(), "dangling": rows })
 }
 
+/// Cross-service calls no indexed provider serves, cut to `limit` (#197).
+pub(crate) fn unserved(graph: &InMemoryGraph, records: &[ir::Unserved], limit: usize) -> Value {
+    let rows: Vec<Value> = records
+        .iter()
+        .take(limit)
+        .map(|u| {
+            json!({
+                "key": u.key.to_string(),
+                "transport": format!("{:?}", u.key.transport),
+                "module": u.module_path,
+                "line": u.line,
+                "holder": graph.get(u.src).map(|n| n.name.clone()),
+            })
+        })
+        .collect();
+    json!({ "shown": rows.len(), "total": records.len(), "calls": rows })
+}
+
 /// Every dangling reference in the graph, most certain first.
 pub(crate) fn dangling_ranked(graph: &InMemoryGraph) -> Vec<&ir::Dangling> {
     let mut records: Vec<&ir::Dangling> = graph.dangling().iter().collect();
@@ -496,5 +514,14 @@ pub(crate) fn base_diff(graph: &InMemoryGraph, d: &crate::basediff::BaseDiff) ->
             "gained": x.gained,
             "lost": x.lost,
         }))).collect::<Vec<_>>(),
+        "removed_routes": d.removed_routes.iter().map(|x| json!({
+            "key": x.key.to_string(),
+            "module": x.module,
+            "consumers": site_rows(graph, &x.consumers),
+        })).collect::<Vec<_>>(),
+        "new_unserved": d.new_unserved.iter().map(|x| json!({
+            "key": x.key.to_string(),
+            "call": site_rows(graph, std::slice::from_ref(&x.site)).remove(0),
+        })).collect::<Vec<_>>(),
     })
 }

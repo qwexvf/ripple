@@ -277,6 +277,37 @@ impl RouteKey {
     }
 }
 
+/// `Http GET /api/users/:param`, `PubSub orders/created`: the key as one line
+/// for people, not for matching.
+impl std::fmt::Display for RouteKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} ", self.transport)?;
+        if let Some(m) = &self.method {
+            write!(f, "{m} ")?;
+        }
+        for seg in &self.path {
+            match seg {
+                Segment::Literal(w) => write!(f, "/{w}")?,
+                Segment::Param => f.write_str("/:param")?,
+                Segment::Wildcard => f.write_str("/*")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A cross-service call no indexed provider serves: a fetch of a route nothing
+/// declares, a publish to a topic nothing handles (#197). `index` used to print
+/// only how many there were, so no query could say which call or where.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Unserved {
+    /// The symbol making the call (the module node for top-level code).
+    pub src: SymbolId,
+    pub module_path: String,
+    pub key: RouteKey,
+    pub line: u32,
+}
+
 fn segments_match(producer: &[Segment], consumer: &[Segment]) -> bool {
     match (producer.first(), consumer.first()) {
         (None, None) => true,

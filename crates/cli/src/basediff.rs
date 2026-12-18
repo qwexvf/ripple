@@ -59,12 +59,31 @@ pub(crate) struct CallDelta {
     pub lost: Vec<String>,
 }
 
+/// A provider key the diff removed that a consumer still calls, with nothing
+/// else serving it (#197).
+#[derive(Debug, Clone)]
+pub(crate) struct RemovedRoute {
+    pub key: ir::RouteKey,
+    /// The file that served it at the base.
+    pub module: String,
+    pub consumers: Vec<Site>,
+}
+
+/// A consumer call the diff added that no indexed provider serves.
+#[derive(Debug, Clone)]
+pub(crate) struct NewUnserved {
+    pub key: ir::RouteKey,
+    pub site: Site,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BaseDiff {
     pub deleted: Vec<Deleted>,
     pub signatures: Vec<SignatureChange>,
     pub arity: Vec<ArityBreak>,
     pub calls: Vec<CallDelta>,
+    pub removed_routes: Vec<RemovedRoute>,
+    pub new_unserved: Vec<NewUnserved>,
 }
 
 /// What the comparison reads.
@@ -115,6 +134,31 @@ fn owner(x: &FileExtract, site: Span) -> Option<SymbolId> {
             )
         })
         .map(|(id, _)| id)
+}
+
+/// The innermost compared definition of `x` whose lines hold `line`, or the
+/// module when the line is top-level. Cross-service facts carry a line only.
+fn owner_at_line(x: &FileExtract, module: &str, line: u32) -> SymbolId {
+    x.defs
+        .iter()
+        .filter(|d| compared(d))
+        .flat_map(|d| {
+            std::iter::once(d.span)
+                .chain(d.extra_spans.iter().copied())
+                .map(move |s| (d.id, s))
+        })
+        .filter(|(_, s)| s.start_line <= line && line <= s.end_line)
+        .min_by_key(|(id, s)| (std::cmp::Reverse(s.start_line), s.end_line, id.0))
+        .map_or_else(|| SymbolId::module(module), |(id, _)| id)
+}
+
+/// The provider keys a file version declares, GraphQL aside.
+fn provided(x: &Option<FileExtract>) -> Vec<&ir::RouteKey> {
+    x.iter()
+        .flat_map(|x| x.cross.provides.iter())
+        .filter(|p| p.key.transport != ir::Transport::Graphql)
+        .map(|p| &p.key)
+        .collect()
 }
 
 /// The names `def` calls in `x`, value references excluded.
@@ -190,6 +234,7 @@ pub(crate) fn compare(inp: &Inputs) -> Result<BaseDiff> {
         let Some(before) = before else { continue };
         ctx.compare_file(before, after.as_ref(), &mut out);
     }
+    ctx.compare_routes(&versions, &mut out);
     out.deleted.sort_by(|a, b| {
         b.callers
             .len()
@@ -222,6 +267,89 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// Provider keys the diff removed that something still calls, and consumer
+    /// calls it added that nothing serves. GraphQL is left out: its consumers are
+    /// operations matched through the schema, not keys.
+    fn compare_routes(&self, versions: &Versions, out: &mut BaseDiff) {
+        let mut removed: Vec<(&ir::RouteKey, &str)> = Vec::new();
+        let mut added: Vec<(&lang::cross::Consumes, &str, &FileExtract)> = Vec::new();
+        for (module, before, after) in versions {
+            let (was, is) = (provided(before), provided(after));
+            removed.extend(
+                was.into_iter()
+                    .filter(|k| !is.contains(k))
+                    .map(|k| (k, module.as_str())),
+            );
+            let Some(now) = after else { continue };
+            let called: Vec<&ir::RouteKey> = before
+                .iter()
+                .flat_map(|b| b.cross.consumes.iter().map(|c| &c.key))
+                .collect();
+            added.extend(
+                now.cross
+                    .consumes
+                    .iter()
+                    .filter(|c| !called.contains(&&c.key))
+                    .map(|c| (c, module.as_str(), now)),
+            );
+        }
+        if removed.is_empty() && added.is_empty() {
+            return;
+        }
+        removed.sort_by_key(|(k, m)| (m.to_string(), k.to_string()));
+        removed.dedup();
+
+        // every file as the working tree has it: the touched ones parsed fresh, the
+        // rest from the cache (a touched file the diff deleted is in neither)
+        let cache = self.cache.get_or_init(self.inp.cache);
+        let mut files: Vec<(&str, &FileExtract)> = cache
+            .iter()
+            .filter(|(m, _)| !self.in_diff.contains(m.as_str()))
+            .map(|(m, c)| (m.as_str(), &c.extract))
+            .collect();
+        files.extend(self.fresh.iter().map(|(m, x)| (*m, *x)));
+        let served = |key: &ir::RouteKey| {
+            files
+                .iter()
+                .any(|(_, x)| x.cross.provides.iter().any(|p| p.key.matches(key)))
+        };
+
+        for (key, module) in removed {
+            let mut consumers = BTreeSet::new();
+            for (m, x) in &files {
+                for c in &x.cross.consumes {
+                    if key.matches(&c.key) && !served(&c.key) {
+                        consumers.insert(Site {
+                            module: (*m).to_owned(),
+                            line: c.line,
+                            caller: owner_at_line(x, m, c.line),
+                        });
+                    }
+                }
+            }
+            if !consumers.is_empty() {
+                out.removed_routes.push(RemovedRoute {
+                    key: key.clone(),
+                    module: module.to_owned(),
+                    consumers: consumers.into_iter().collect(),
+                });
+            }
+        }
+        for (c, module, x) in added {
+            if !served(&c.key) {
+                out.new_unserved.push(NewUnserved {
+                    key: c.key.clone(),
+                    site: Site {
+                        module: module.to_owned(),
+                        line: c.line,
+                        caller: owner_at_line(x, module, c.line),
+                    },
+                });
+            }
+        }
+        out.new_unserved.sort_by(|a, b| a.site.cmp(&b.site));
+    }
+
     fn prior(&self) -> &InMemoryGraph {
         let Some(load) = self.inp.prior else {
             return self.inp.current;

@@ -393,6 +393,9 @@ pub struct ReviewResult {
     /// References in the changed files to names their in-repo target does not
     /// define, most certain first (#195).
     pub dangling: Vec<ir::Dangling>,
+    /// Cross-service calls in the changed files that no indexed provider serves,
+    /// by file and line (#197).
+    pub unserved: Vec<ir::Unserved>,
     /// Reasons most changed symbols share, said once for the diff instead of on
     /// every row, where they could not help pick a row (#194).
     pub notes: Vec<String>,
@@ -697,10 +700,18 @@ pub fn review_focus(
             .then(a.site.start_line.cmp(&b.site.start_line))
     });
 
+    let unserved: Vec<ir::Unserved> = graph
+        .unserved()
+        .iter()
+        .filter(|u| in_diff(&u.module_path))
+        .cloned()
+        .collect();
+
     ReviewResult {
         focus,
         total,
         dangling,
+        unserved,
         missing_cochange: missing,
         untested,
         tests_to_run,

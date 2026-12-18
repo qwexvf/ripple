@@ -52,6 +52,10 @@ pub struct CrossEdges {
     /// nobody has taught the detector shows up here as a number; before there was
     /// a counter, 11 operations lost to codegen casing showed up as nothing at all.
     pub unmatched_consumers: usize,
+    /// The non-GraphQL consumer calls behind that count, by file and line. A
+    /// GraphQL operation is matched field by field through the schema, so its
+    /// misses stay a count.
+    pub unserved: Vec<ir::Unserved>,
     /// distinct producer keys no consumer ever reached — a schema field, route or
     /// topic that nothing calls, or one whose callers ripple cannot see yet
     pub unused_providers: usize,
@@ -583,6 +587,7 @@ pub fn link_cross_service(files: &[CachedFile], nodes: &[Node]) -> CrossEdges {
     }
 
     let mut endpoints = 0;
+    let mut unserved = Vec::new();
     for f in files {
         let empty = Vec::new();
         let spans = fn_spans.get(f.module_path.as_str()).unwrap_or(&empty);
@@ -590,6 +595,12 @@ pub fn link_cross_service(files: &[CachedFile], nodes: &[Node]) -> CrossEdges {
             let hits = endpoints_idx.matches(&c.key);
             if hits.is_empty() {
                 unmatched_consumers += 1;
+                unserved.push(ir::Unserved {
+                    src: caller_at(spans, &f.module_path, c.line).0,
+                    module_path: f.module_path.clone(),
+                    key: c.key.clone(),
+                    line: c.line,
+                });
                 continue;
             }
             matched.insert(c.key.clone());
@@ -621,6 +632,13 @@ pub fn link_cross_service(files: &[CachedFile], nodes: &[Node]) -> CrossEdges {
         .chain(endpoints_idx.keys())
         .collect();
     let unused_providers = declared.iter().filter(|k| !matched.contains(**k)).count();
+    unserved.sort_by(|a, b| {
+        (&a.module_path, a.line, a.key.to_string()).cmp(&(
+            &b.module_path,
+            b.line,
+            b.key.to_string(),
+        ))
+    });
 
     CrossEdges {
         edges,
@@ -631,6 +649,7 @@ pub fn link_cross_service(files: &[CachedFile], nodes: &[Node]) -> CrossEdges {
         imported,
         mounted,
         unmatched_consumers,
+        unserved,
         unused_providers,
         endpoints,
         route_paths,
