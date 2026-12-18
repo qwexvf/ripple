@@ -3830,20 +3830,31 @@ fn cmd_review(args: &[String]) -> Result<()> {
         if !graph.unresolved_recorded() {
             println!("\n{UNRESOLVED_UNKNOWN}");
         }
-        if !r.missing_cochange.is_empty() {
-            let commits = commit_counts(&root, &tag);
-            let shown = r.missing_cochange.len().min(8);
+        let commits = if r.missing_cochange.is_empty() {
+            HashMap::new()
+        } else {
+            commit_counts(&root, &tag)
+        };
+        let (expected, weak) = payload::expected_cochanges(&r.missing_cochange, &commits);
+        if !expected.is_empty() {
+            let shown = expected.len().min(8);
+            let left_out = if weak > 0 {
+                format!("; {weak} rarer pair(s) left out")
+            } else {
+                String::new()
+            };
             println!(
-                "\n⚠ expected co-changes absent ({shown} of {}, strongest first):",
-                r.missing_cochange.len()
+                "\n⚠ expected co-changes absent ({shown} of {}, most often first{left_out}):",
+                expected.len()
             );
-            for m in &r.missing_cochange[..shown] {
-                let counts = payload::cochange_counts(m, &commits)
+            for e in &expected[..shown] {
+                let counts = e
+                    .counts
                     .map(|(together, of)| format!("{together} of {of} commits, "))
                     .unwrap_or_default();
                 println!(
                     "  {}  (with {}: {counts}score {:.2})",
-                    m.node.module_path, m.partner, m.score
+                    e.row.node.module_path, e.row.partner, e.row.score
                 );
             }
         }
@@ -4594,6 +4605,55 @@ mod tests {
         // a looser rule still says which rule fired
         let loose = lookup_note("run", &[&a], store::Match::Substring).expect("loose");
         assert!(loose.contains("substring"), "{loose}");
+    }
+
+    /// A file that always moved with a hot one scored 1.0 from both sides, so a
+    /// diff to `main.rs` listed `dsl.rs`, which changed in 6 of its 59 commits
+    /// (#180). What a reviewer needs is the share of the changed file's commits.
+    #[test]
+    fn a_missing_cochange_is_claimed_by_its_share_of_the_changed_files_commits() {
+        let row = |module: &str, partner: &str, score: f32| query::MissingCoChange {
+            node: named(module, module),
+            partner: partner.to_owned(),
+            score,
+        };
+        let missing = vec![
+            row("dsl.rs", "main.rs", 1.0),
+            row("schema.rs", "lib.rs", 0.75),
+            row("unknown.rs", "lib.rs", 0.5),
+        ];
+        let commits = HashMap::from([
+            ("main.rs".to_owned(), 59),
+            ("dsl.rs".to_owned(), 6),
+            ("lib.rs".to_owned(), 10),
+            ("schema.rs".to_owned(), 8),
+        ]);
+        let (kept, weak) = payload::expected_cochanges(&missing, &commits);
+        let modules: Vec<&str> = kept
+            .iter()
+            .map(|e| e.row.node.module_path.as_str())
+            .collect();
+        assert_eq!(
+            modules,
+            vec!["schema.rs", "unknown.rs"],
+            "known shares first"
+        );
+        assert_eq!(weak, 1, "dsl.rs is in 10% of main.rs's commits");
+        assert_eq!(kept[0].counts, Some((6, 10)));
+        assert!((kept[0].share.unwrap() - 0.6).abs() < 1e-6);
+        assert_eq!(kept[1].share, None, "no count, no claim either way");
+
+        let doc = payload::missing_cochange(&missing, &commits);
+        assert_eq!(
+            (doc["total"].as_u64(), doc["weak"].as_u64()),
+            (Some(2), Some(1))
+        );
+        assert_eq!(
+            doc["files"][0]["share"]
+                .as_f64()
+                .map(|s| (s * 10.0).round()),
+            Some(6.0)
+        );
     }
 
     /// Two methods sharing a name in one file cannot be told apart by `--in-file`,

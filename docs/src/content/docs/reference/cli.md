@@ -214,11 +214,15 @@ symbol, nearest first, with `shown` and `total`. `impact` carries the same list 
 symbol you asked about, and the human output ends with it.
 
 `missing_cochange` lists files that usually change with one the diff touches and are absent
-this time, strongest coupling first, as `{shown, total, files}`. Each entry names the
-changed file that predicts it (`partner`), the pair's coupling `score`, and the counts
-behind it: `together` of the partner's `partner_commits` commits also touched the absent
-file (`module_commits` is that file's own count). The counts come from the overlay cache
-`index` writes; a count that cannot be read is `null`.
+this time, as `{shown, total, weak, files}`. Each entry names the changed file that predicts
+it (`partner`), the pair's coupling `score`, and the counts behind it: `together` of the
+partner's `partner_commits` commits also touched the absent file (`module_commits` is that
+file's own count), and `share` is `together / partner_commits`. Rows are ordered by `share`,
+and a file in fewer than 30% of the partner's commits is left out and counted in `weak`.
+`score` divides by the smaller file's count, so a file that changed 6 times, always beside a
+`main.rs` that changed 59 times, scores 1.0; from a diff to `main.rs` it is a 10% event. The
+counts come from the overlay cache `index` writes; a count that cannot be read is `null`, and
+such a row is kept.
 
 The risk reasons (`high churn`, `high bug-density`) compare against the whole repository,
 so in an actively developed area every row can clear them. When more than half of four or
