@@ -1224,6 +1224,7 @@ fn review_payload(r: &query::ReviewResult, commits: &HashMap<String, u32>) -> Va
         }))).collect::<Vec<_>>(),
         // without `total` a caller reads focus.len() as the size of the diff (#41)
         "total": r.total,
+        "notes": r.notes,
         "missing_cochange": payload::missing_cochange(&r.missing_cochange, commits),
         // rows, not bare names: three `constructor_names` could not be told apart
         "untested": r.untested.iter().map(|n| Value::Object(payload::symbol_fields(n))).collect::<Vec<_>>(),
@@ -3573,6 +3574,9 @@ fn cmd_review(args: &[String]) -> Result<()> {
             r.focus.len(),
             r.total
         );
+        for n in &r.notes {
+            println!("  ({n})");
+        }
         for f in &r.focus {
             println!(
                 "  {:.2}  {} ({}:{}-{})  — {}",
@@ -4301,6 +4305,7 @@ mod tests {
             missing_cochange: Vec::new(),
             untested: vec![node],
             tests_to_run: Vec::new(),
+            notes: Vec::new(),
             tests_known: true,
         };
         let v = review_payload(&r, &HashMap::new());

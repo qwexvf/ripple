@@ -215,7 +215,12 @@ this time, strongest coupling first, as `{shown, total, files}`. Each entry name
 changed file that predicts it (`partner`), the pair's coupling `score`, and the counts
 behind it: `together` of the partner's `partner_commits` commits also touched the absent
 file (`module_commits` is that file's own count). The counts come from the overlay cache
-`index` writes; a count that cannot be read is `null`. A base git cannot resolve is an error naming
+`index` writes; a count that cannot be read is `null`.
+
+The risk reasons (`high churn`, `high bug-density`) compare against the whole repository,
+so in an actively developed area every row can clear them. When more than half of four or
+more changed symbols share one, it is said once in `notes` (printed under the header)
+instead of on every row. The scores themselves are unchanged. A base git cannot resolve is an error naming
 it, never an empty review: a typo used to print "no changes to review" and exit 0.
 
 ## `ripple neighbors <symbol>`

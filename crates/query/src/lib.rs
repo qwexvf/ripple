@@ -390,6 +390,9 @@ pub struct ReviewResult {
     /// The tests that reach any changed symbol, nearest first, deduplicated:
     /// what to run before trusting the change.
     pub tests_to_run: Vec<TestHit>,
+    /// Reasons most changed symbols share, said once for the diff instead of on
+    /// every row, where they could not help pick a row (#194).
+    pub notes: Vec<String>,
     /// whether this graph knows about tests at all. False means `untested` is
     /// empty because nothing could be determined, not because everything is
     /// covered — the two read identically otherwise (#36).
@@ -623,6 +626,7 @@ pub fn review_focus(
     }
     let mut tests_to_run: Vec<TestHit> = to_run.into_values().collect();
     tests_to_run.sort_by(|a, b| a.depth.cmp(&b.depth).then(a.node.id.0.cmp(&b.node.id.0)));
+    let notes = lift_shared_reasons(&mut focus);
     focus.sort_by(|a, b| {
         b.review_priority
             .total_cmp(&a.review_priority)
@@ -681,8 +685,41 @@ pub fn review_focus(
         missing_cochange: missing,
         untested,
         tests_to_run,
+        notes,
         tests_known,
     }
+}
+
+/// The risk reasons whose thresholds are repo-wide percentiles, and so can be
+/// true of every row in an actively developed area.
+const LIFTABLE_REASONS: [&str; 2] = ["high churn", "high bug-density"];
+
+/// Take reasons most rows share off the rows and return them as diff-level
+/// notes. A reason on 10 of 12 rows ("high churn (0.99)" on ripple's own
+/// `review HEAD~4`) cannot help choose which row to open (#194). The scores
+/// stay on each row's node; only the sentence moves. Small diffs keep their
+/// reasons: with three rows, sharing one says little about the rest of the repo.
+fn lift_shared_reasons(focus: &mut [FocusItem]) -> Vec<String> {
+    const MIN_ROWS: usize = 4;
+    if focus.len() < MIN_ROWS {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    for prefix in LIFTABLE_REASONS {
+        let has = |f: &FocusItem| f.reasons.iter().any(|r| r.starts_with(prefix));
+        let sharing = focus.iter().filter(|f| has(f)).count();
+        if sharing * 2 <= focus.len() {
+            continue;
+        }
+        for f in focus.iter_mut() {
+            f.reasons.retain(|r| !r.starts_with(prefix));
+        }
+        notes.push(format!(
+            "{prefix} on {sharing} of {} changed symbols, so it is not repeated per row",
+            focus.len()
+        ));
+    }
+    notes
 }
 
 // ── locate: natural-language task → entrypoint seeds ───────────────────────
@@ -1515,6 +1552,37 @@ mod tests {
             vec![("strong.rs", "a.rs", 0.9), ("weak.rs", "b.rs", 0.8)],
             "b.rs is in the diff, so it is not missing"
         );
+    }
+
+    /// A reason most rows share is said once for the diff, not on every row:
+    /// "high churn" on 10 of 12 rows tells the reader nothing about which to
+    /// open (#194). A reason only some rows have stays on them.
+    #[test]
+    fn a_reason_most_rows_share_becomes_a_diff_note() {
+        let nodes: Vec<Node> = (0..5)
+            .map(|i| {
+                let mut n = node("a.ts", &format!("f{i}"));
+                (n.span.start_line, n.span.end_line) = (i * 10 + 1, i * 10 + 5);
+                n.risk.churn = 0.9;
+                n.risk.bug_density = if i == 0 { 0.9 } else { 0.1 };
+                n
+            })
+            .collect();
+        let graph = InMemoryGraph::from_parts(nodes, Vec::new());
+        let changed = HashMap::from([("a.ts".to_owned(), vec![(1, 50)])]);
+        let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
+        assert!(r
+            .focus
+            .iter()
+            .all(|f| !f.reasons.iter().any(|s| s.starts_with("high churn"))));
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
+        assert!(
+            r.notes[0].starts_with("high churn on 5 of 5"),
+            "{:?}",
+            r.notes
+        );
+        let f0 = r.focus.iter().find(|f| f.node.name == "f0").unwrap();
+        assert!(f0.reasons.iter().any(|s| s.starts_with("high bug-density")));
     }
 
     /// One repository's tests used to answer for another's: `tests_known` scanned
