@@ -397,28 +397,78 @@ pub(crate) fn cochange_counts(
     Some((together, partner))
 }
 
-/// Files that usually move with the diff and did not, strongest first, each
-/// with the changed file that predicts it and the counts behind the claim (#193).
+/// Share of the changed file's commits that must also touch a file before its
+/// absence is reported, the same floor the overlay puts on a pair's coupling.
+const EXPECTED_SHARE: f32 = 0.3;
+
+/// A missing co-change worth claiming, with what it rests on.
+pub(crate) struct Expected<'a> {
+    pub(crate) row: &'a query::MissingCoChange,
+    /// `(together, of)`, see [`cochange_counts`].
+    pub(crate) counts: Option<(u32, u32)>,
+    /// `together / of`: how often the changed file moved with this one.
+    pub(crate) share: Option<f32>,
+}
+
+/// The missing co-changes to report, by share of the changed file's commits,
+/// and how many were too weak to claim (#180).
+///
+/// A pair's score is shared commits over the *smaller* file's count, so a file
+/// that changed 6 times, each time beside a `main.rs` that changed 59 times,
+/// scores 1.0 from both sides. Seen from a diff to `main.rs` it is a 10% event.
+/// A row whose counts cannot be read keeps its place: unknown is not weak.
+pub(crate) fn expected_cochanges<'a>(
+    missing: &'a [query::MissingCoChange],
+    commits: &HashMap<String, u32>,
+) -> (Vec<Expected<'a>>, usize) {
+    let all: Vec<Expected> = missing
+        .iter()
+        .map(|row| {
+            let counts = cochange_counts(row, commits);
+            let share = counts.map(|(together, of)| together as f32 / of.max(1) as f32);
+            Expected { row, counts, share }
+        })
+        .collect();
+    let before = all.len();
+    let mut kept: Vec<Expected> = all
+        .into_iter()
+        .filter(|e| e.share.is_none_or(|s| s >= EXPECTED_SHARE))
+        .collect();
+    kept.sort_by(|a, b| {
+        let key = |e: &Expected| e.share.unwrap_or(-1.0);
+        key(b)
+            .total_cmp(&key(a))
+            .then(b.row.score.total_cmp(&a.row.score))
+            .then(a.row.node.module_path.cmp(&b.row.node.module_path))
+    });
+    let weak = before - kept.len();
+    (kept, weak)
+}
+
+/// Files that usually move with the diff and did not, most often first, each
+/// with the changed file that predicts it and the counts behind the claim
+/// (#193). `weak` counts the pairs left out for moving with it too rarely.
 pub(crate) fn missing_cochange(
     missing: &[query::MissingCoChange],
     commits: &HashMap<String, u32>,
 ) -> Value {
-    let rows: Vec<Value> = missing
+    let (kept, weak) = expected_cochanges(missing, commits);
+    let rows: Vec<Value> = kept
         .iter()
         .take(MISSING_SHOWN)
-        .map(|m| {
-            let counts = cochange_counts(m, commits);
+        .map(|e| {
             json!({
-                "module": m.node.module_path,
-                "partner": m.partner,
-                "score": m.score,
-                "together": counts.map(|c| c.0),
-                "partner_commits": counts.map(|c| c.1),
-                "module_commits": commits.get(&m.node.module_path),
+                "module": e.row.node.module_path,
+                "partner": e.row.partner,
+                "score": e.row.score,
+                "share": e.share,
+                "together": e.counts.map(|c| c.0),
+                "partner_commits": e.counts.map(|c| c.1),
+                "module_commits": commits.get(&e.row.node.module_path),
             })
         })
         .collect();
-    json!({ "shown": rows.len(), "total": missing.len(), "files": rows })
+    json!({ "shown": rows.len(), "total": kept.len(), "weak": weak, "files": rows })
 }
 
 /// A reference to a name its in-repo target does not define, with the symbol
