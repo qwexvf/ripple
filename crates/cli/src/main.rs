@@ -1212,7 +1212,7 @@ fn write_index_pointers(primary: &Path, roots: &[(String, PathBuf)]) -> Result<(
 /// One function on purpose: the two surfaces had drifted, and the MCP one — the
 /// surface an agent actually reads — was missing every fix the CLI had gained
 /// (namespacing, `total`, `changed_lines`, `untested_known`).
-fn review_payload(r: &query::ReviewResult) -> Value {
+fn review_payload(r: &query::ReviewResult, commits: &HashMap<String, u32>) -> Value {
     json!({
         "focus": r.focus.iter().map(|f| payload::row(&f.node, json!({
             "lines": [f.node.span.start_line, f.node.span.end_line],
@@ -1224,13 +1224,25 @@ fn review_payload(r: &query::ReviewResult) -> Value {
         }))).collect::<Vec<_>>(),
         // without `total` a caller reads focus.len() as the size of the diff (#41)
         "total": r.total,
-        "missing_cochange": r.missing_cochange.iter().map(|n| &n.module_path).collect::<Vec<_>>(),
+        "missing_cochange": payload::missing_cochange(&r.missing_cochange, commits),
         // rows, not bare names: three `constructor_names` could not be told apart
         "untested": r.untested.iter().map(|n| Value::Object(payload::symbol_fields(n))).collect::<Vec<_>>(),
         // and without this it cannot tell "nothing untested" from "cannot tell" (#36)
         "untested_known": r.tests_known,
         "tests_to_run": payload::tests_to_run(&r.tests_to_run),
     })
+}
+
+/// Commits per file in `root`'s mining window, keyed by the module paths the
+/// graph stores: the counts behind each missing co-change (#193). Read from the
+/// overlay cache that indexing wrote, so it costs a file read while HEAD is
+/// where the index left it.
+fn commit_counts(root: &Path, tag: &str) -> HashMap<String, u32> {
+    overlay::mine_cached(root)
+        .commits
+        .into_iter()
+        .map(|(path, n)| (resolve::namespace(tag, &path), n))
+        .collect()
 }
 
 /// The diff `review` ranks, with a git failure named instead of read as "no
@@ -3440,7 +3452,7 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 usize_arg("budget", 15),
                 &tag,
             );
-            Ok(review_payload(&r))
+            Ok(review_payload(&r, &commit_counts(root, &tag)))
         }
         "neighbors" => {
             let sym = str_arg("symbol").ok_or("symbol required")?;
@@ -3545,7 +3557,7 @@ fn cmd_review(args: &[String]) -> Result<()> {
     if json {
         let doc = json_answer(
             &store,
-            review_payload(&r),
+            review_payload(&r, &commit_counts(&root, &tag)),
             args.iter().any(|a| a == "--sync"),
         );
         println!("{}", serde_json::to_string_pretty(&doc)?);
@@ -3589,9 +3601,20 @@ fn cmd_review(args: &[String]) -> Result<()> {
             }
         }
         if !r.missing_cochange.is_empty() {
-            println!("\n⚠ expected co-changes absent (usually changed together):");
-            for n in r.missing_cochange.iter().take(8) {
-                println!("  {}", n.module_path);
+            let commits = commit_counts(&root, &tag);
+            let shown = r.missing_cochange.len().min(8);
+            println!(
+                "\n⚠ expected co-changes absent ({shown} of {}, strongest first):",
+                r.missing_cochange.len()
+            );
+            for m in &r.missing_cochange[..shown] {
+                let counts = payload::cochange_counts(m, &commits)
+                    .map(|(together, of)| format!("{together} of {of} commits, "))
+                    .unwrap_or_default();
+                println!(
+                    "  {}  (with {}: {counts}score {:.2})",
+                    m.node.module_path, m.partner, m.score
+                );
             }
         }
     }
@@ -4280,7 +4303,7 @@ mod tests {
             tests_to_run: Vec::new(),
             tests_known: true,
         };
-        let v = review_payload(&r);
+        let v = review_payload(&r, &HashMap::new());
         assert_eq!(v["total"], 9, "the pre-truncation count survives (#41)");
         assert_eq!(v["untested_known"], true, "tested vs unknowable (#36)");
         assert_eq!(v["focus"][0]["changed_lines"], 7);
