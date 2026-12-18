@@ -1226,6 +1226,18 @@ fn review_payload(r: &query::ReviewResult) -> Value {
     })
 }
 
+/// The diff `review` ranks, with a git failure named instead of read as "no
+/// changes" (#185). Shared by the CLI and the MCP tool.
+fn diff_or_explain(root: &Path, base: Option<&str>) -> Result<HashMap<String, Vec<(u32, u32)>>> {
+    overlay::diff_lines(root, base).map_err(|e| {
+        let what = base.map_or_else(
+            || "the working tree against HEAD".to_owned(),
+            |b| format!("against '{b}'"),
+        );
+        anyhow::anyhow!("cannot diff {what}: {}", e.message())
+    })
+}
+
 /// Re-key a diff's repo-relative paths as the module paths the graph stores.
 /// A single-root index has an empty tag and this is the identity.
 fn namespaced(
@@ -2297,7 +2309,11 @@ fn measure_case(repo_root: &Path, case: &overlay::SzzCase) -> Result<Option<Case
         let graph = build_indexed_graph(std::slice::from_ref(&wt))?;
         // the introducer's own diff, in its tree's coordinates (workdir == its tree)
         let base = format!("{}^", case.introduced_at);
-        let changed = overlay::diff_lines(&wt, Some(&base));
+        // an introducer git cannot diff (gc'd parent) is a case we cannot score,
+        // the same as one it cannot check out
+        let Ok(changed) = overlay::diff_lines(&wt, Some(&base)) else {
+            return Ok(None);
+        };
         if changed.is_empty() {
             return Ok(None);
         }
@@ -3417,7 +3433,11 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
             // them — this tool answered "nothing changed" for every multi-root repo
             let store = RedbStore::open(db_path(root).map_err(|e| e.to_string())?);
             let tag = root_tag(&store, root).map_err(|e| e.to_string())?;
-            let changed = namespaced(&tag, overlay::diff_lines(root, str_arg("base").as_deref()));
+            let base = str_arg("base");
+            let changed = namespaced(
+                &tag,
+                diff_or_explain(root, base.as_deref()).map_err(|e| format!("{e:#}"))?,
+            );
             let r = query::review_focus(graph, &changed, usize_arg("budget", 15), &tag);
             Ok(mcp_text(review_payload(&r)))
         }
@@ -3531,7 +3551,7 @@ fn cmd_review(args: &[String]) -> Result<()> {
     // a multi-root index stores tag-prefixed module paths, and review compares the
     // diff's paths to them by equality — unnamespaced, every match silently missed
     let tag = root_tag(&store, &root)?;
-    let changed = namespaced(&tag, overlay::diff_lines(&root, base.map(String::as_str)));
+    let changed = namespaced(&tag, diff_or_explain(&root, base.map(String::as_str))?);
     if changed.is_empty() {
         println!("no changes to review (vs {})", base.map_or("HEAD", |s| s));
         return Ok(());
