@@ -8,6 +8,7 @@
 //! [`symbol_fields`].
 
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use store::{Dir, InMemoryGraph};
 
 /// The fields every row that names a symbol carries: which one (`symbol`,
@@ -326,4 +327,40 @@ pub(crate) fn search(hits: &[(u32, &ir::Node)], limit: usize) -> Value {
         .map(|(score, n)| row(n, json!({ "score": score })))
         .collect();
     json!({ "shown": out.len(), "total": hits.len(), "results": out })
+}
+
+/// Every module path a document names, under any of the keys rows use for one.
+///
+/// Read off the finished document rather than threaded through each builder, so
+/// a new answer cannot forget to report the files it rests on.
+pub(crate) fn modules_in(doc: &Value) -> BTreeSet<String> {
+    const KEYS: [&str; 3] = ["module", "from_module", "target_module"];
+    let mut out = BTreeSet::new();
+    let mut stack = vec![doc];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    match v.as_str() {
+                        Some(path) if KEYS.contains(&k.as_str()) => {
+                            out.insert(path.to_owned());
+                        }
+                        _ => stack.push(v),
+                    }
+                }
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Attach `stale`: the files this answer rests on that changed since indexing.
+/// Always present, so an empty list means "checked, current" (#189).
+pub(crate) fn with_stale(mut doc: Value, stale: Vec<String>) -> Value {
+    if let Value::Object(m) = &mut doc {
+        m.insert("stale".into(), json!(stale));
+    }
+    doc
 }

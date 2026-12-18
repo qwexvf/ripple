@@ -316,7 +316,10 @@ fn cli_json_and_mcp_give_the_same_answer() {
         root,
         &[
             ("impact", json!({"symbol": "loadUser"})),
-            ("neighbors", json!({"symbol": "loadUser", "direction": "in"})),
+            (
+                "neighbors",
+                json!({"symbol": "loadUser", "direction": "in"}),
+            ),
             ("risk", json!({"target": "main"})),
             ("path", json!({"from": "boot", "to": "loadUser"})),
             ("search", json!({"query": "load user", "limit": 20})),
@@ -340,4 +343,33 @@ fn cli_json_and_mcp_give_the_same_answer() {
     assert_eq!(main["line"], 3, "definition line");
     assert_eq!(main["site_line"], 4, "where it calls loadUser");
     assert_eq!(answers[3]["total"], 1);
+}
+
+/// An answer built from files edited since indexing says so inside the JSON, on
+/// the CLI and in MCP. The warning used to exist only on stderr, which a caller
+/// parsing stdout never reads, and MCP never checked at all (#189).
+#[test]
+fn json_answers_name_the_files_that_changed_since_indexing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.ts");
+    std::fs::write(
+        &a,
+        "export function loadUser(id: string) {}\nexport function main() {\n  loadUser(\"a\");\n}\n",
+    )
+    .unwrap();
+    let root = tmp.path().to_str().unwrap();
+    assert!(ripple(&["index", root]).status.success());
+    let fresh = ripple(&["impact", "loadUser", "--json", "--root", root]);
+    let doc: serde_json::Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert_eq!(doc["stale"], serde_json::json!([]));
+
+    std::fs::write(&a, "export function loadUser(id: number) {}\n").unwrap();
+    let out = ripple(&["impact", "loadUser", "--json", "--root", root]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["stale"], serde_json::json!(["a.ts"]));
+    let mcp = mcp_answers(
+        root,
+        &[("impact", serde_json::json!({"symbol": "loadUser"}))],
+    );
+    assert_eq!(mcp[0]["stale"], serde_json::json!(["a.ts"]));
 }

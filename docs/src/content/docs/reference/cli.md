@@ -227,7 +227,9 @@ candidate count, `ambiguous`, and the first matched symbols.
 Every `--json` row that names a symbol carries `symbol`, `qualified`, `kind`, `module` and
 `line`, and every budgeted answer `shown` and `total`. The MCP tools and the daemon return
 these same documents, from the same code. An `impact` row also has `site_line`, where it
-uses the symbol it was reached from.
+uses the symbol it was reached from. Every `--json` answer also carries `stale`, the files it
+names that changed since indexing (always empty under `--sync`), because the stderr warning
+never reaches a caller that parses stdout.
 
 ## `ripple path <from> <to>`
 
