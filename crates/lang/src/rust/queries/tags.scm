@@ -19,6 +19,11 @@
 (union_item name: (type_identifier) @name) @def.class
 (trait_item name: (type_identifier) @name) @def.interface
 (type_item name: (type_identifier) @name) @def.type
+; A `macro_rules!` template is code that calls what it names, so it is a function
+; for attribution: with no definition around it, its calls fell to the file node
+; (#178). Invocations (`name!(…)`) are not linked to it yet; a by-name link would
+; also send `error!` and `format!` to any repo function sharing the name (#177).
+(macro_definition name: (identifier) @name) @def.function
 
 ; Members of the types above. A `match` on `Kind::Route` or a read of `node.span`
 ; depends on the variant/field, not on the whole type, so they are symbols of their
