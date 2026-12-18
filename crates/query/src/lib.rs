@@ -3,7 +3,7 @@
 //! over dependency edges (reverse direction) — the convergent alternative to the
 //! naive path-sum, and the fix for `neighbors --in` fan-out. See docs/06-risk-and-queries.md.
 
-use ir::{Edge, EdgeKind, Node, SymbolId};
+use ir::{Edge, EdgeKind, Node, NodeKind, SymbolId};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use store::InMemoryGraph;
@@ -321,23 +321,66 @@ pub struct ReviewResult {
     pub tests_known: bool,
 }
 
-/// How many of a symbol's lines the diff touched, across every definition site.
-fn changed_within(sym: &Node, ranges: &[(u32, u32)]) -> u32 {
-    sym.definition_spans()
-        .map(|span| {
-            ranges
-                .iter()
-                .map(|&(rs, re)| {
-                    let lo = rs.max(span.start_line);
-                    let hi = re.min(span.end_line);
-                    hi.saturating_sub(lo).saturating_add(u32::from(hi >= lo))
-                })
-                .sum::<u32>()
-        })
-        .sum()
+/// Changed lines per symbol, each line credited to exactly one symbol: the
+/// innermost one with a definition site containing it.
+///
+/// Crediting every symbol whose span overlapped a change reported one edit
+/// several times: adding a method also "changed" the 245-line trait around it,
+/// and an edit on line 1 added a row for the whole file, whose module node spans
+/// 1-1 (#190). A field is part of its container's shape, so its lines go to the
+/// container. Lines no symbol contains are top-level code (imports, module
+/// statements) and go to the file's module node.
+fn credit_lines(
+    graph: &InMemoryGraph,
+    changed: &HashMap<String, Vec<(u32, u32)>>,
+) -> HashMap<SymbolId, u32> {
+    let mut by_file: HashMap<&str, Vec<&Node>> = HashMap::new();
+    for node in graph.nodes() {
+        if changed.contains_key(&node.module_path) {
+            by_file
+                .entry(node.module_path.as_str())
+                .or_default()
+                .push(node);
+        }
+    }
+    let mut credit: HashMap<SymbolId, u32> = HashMap::new();
+    for (path, ranges) in changed {
+        let nodes = by_file.get(path.as_str()).map_or(&[][..], Vec::as_slice);
+        let module = nodes.iter().find(|n| is_module(n)).map(|n| n.id);
+        let sites: Vec<(u32, u32, SymbolId)> = nodes
+            .iter()
+            .filter(|n| !is_module(n) && n.kind != NodeKind::Field)
+            .flat_map(|n| {
+                n.definition_spans()
+                    .map(move |sp| (sp.start_line, sp.end_line, n.id))
+            })
+            .collect();
+        for &(rs, re) in ranges {
+            for line in rs..=re {
+                // innermost = shortest site; among equals the later start is the
+                // nested one, and the id makes the choice total
+                let owner = sites
+                    .iter()
+                    .filter(|&&(s, e, _)| s <= line && line <= e)
+                    .min_by_key(|&&(s, e, id)| (e - s, std::cmp::Reverse(s), id.0))
+                    .map(|&(_, _, id)| id)
+                    .or(module);
+                if let Some(id) = owner {
+                    *credit.entry(id).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    credit
 }
 
-/// What share of the symbol this diff rewrote, 0..1.
+/// The node standing for a whole file rather than a declaration in it.
+fn is_module(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Module | NodeKind::File)
+}
+
+/// What share of the symbol this diff rewrote, 0..1, from the lines credited
+/// to it.
 ///
 /// Every other term in the ranking looks backwards — dependents, churn,
 /// bug-density — so a function *added* by the diff under review scores at the
@@ -345,12 +388,17 @@ fn changed_within(sym: &Node, ranges: &[(u32, u32)]) -> u32 {
 /// put the largest new function at rank 11 of 37, under a one-line registry entry
 /// with a big blast radius (#42). This is the one term that reads the change
 /// itself: rewriting a whole function is worth twice a one-line touch of it.
-fn rewrite_share(sym: &Node, ranges: &[(u32, u32)]) -> f32 {
+/// A module node's span says nothing about the file's length, so top-level
+/// edits count as a patch, never a rewrite.
+fn rewrite_share(sym: &Node, credited: u32) -> f32 {
+    if is_module(sym) {
+        return 0.0;
+    }
     let lines: u32 = sym
         .definition_spans()
         .map(|s| s.end_line.saturating_sub(s.start_line).saturating_add(1))
         .sum();
-    (changed_within(sym, ranges) as f32 / lines.max(1) as f32).min(1.0)
+    (credited as f32 / lines.max(1) as f32).min(1.0)
 }
 
 /// Rank the symbols touched by a diff (`changed`: file → changed line ranges,
@@ -377,23 +425,16 @@ pub fn review_focus(
     budget: usize,
     scope: &str,
 ) -> ReviewResult {
-    // changed symbols = def nodes any of whose definition sites overlaps a changed
-    // range. Several sites is ordinary code — Elixir's multi-clause functions,
-    // reopened classes — and reading only the primary span made editing the second
-    // clause drop the function from the review entirely.
-    let mut changed_syms: Vec<Node> = Vec::new();
-    for node in graph.nodes() {
-        if let Some(ranges) = changed.get(&node.module_path) {
-            let overlaps = node.definition_spans().any(|sp| {
-                ranges
-                    .iter()
-                    .any(|&(rs, re)| sp.start_line <= re && sp.end_line >= rs)
-            });
-            if overlaps {
-                changed_syms.push(node.clone());
-            }
-        }
-    }
+    // changed symbols = the symbols credited with a changed line. Every definition
+    // site counts: Elixir's multi-clause functions and reopened classes are one
+    // symbol written several times, and reading only the primary span made editing
+    // the second clause drop the function from the review entirely.
+    let credit = credit_lines(graph, changed);
+    let mut changed_syms: Vec<Node> = credit
+        .keys()
+        .filter_map(|id| graph.get(*id).cloned())
+        .collect();
+    changed_syms.sort_by_key(|n| n.id.0);
 
     // a graph with no Tests edge cannot tell tested from untested, and flagging
     // every row is the same as flagging none (#36). Asked per root: in a multi-root
@@ -427,12 +468,11 @@ pub fn review_focus(
             .filter(|h| !is_test_side(graph, h.node.id))
             .map(|h| h.weight)
             .sum();
-        let empty = Vec::new();
-        let ranges = changed.get(&sym.module_path).unwrap_or(&empty);
-        let changed_lines = changed_within(sym, ranges);
+        let changed_lines = credit.get(&sym.id).copied().unwrap_or(0);
         let review_priority = (1.0 + sym.risk.composite)
             * (1.0 + down_weight.ln_1p())
-            * (1.0 + (changed_lines as f32).ln_1p() * (0.5 + 0.5 * rewrite_share(sym, ranges)))
+            * (1.0
+                + (changed_lines as f32).ln_1p() * (0.5 + 0.5 * rewrite_share(sym, changed_lines)))
             * if sym.is_test { TEST_SIDE_WEIGHT } else { 1.0 };
 
         let mut reasons = Vec::new();
@@ -1132,6 +1172,54 @@ mod tests {
         assert_eq!(lines, vec![60, 1], "and the count is reported, not implied");
     }
 
+    /// One edit is one row. Adding a method used to also report the 245-line trait
+    /// around it, and an edit on line 1 added a whole-file row because the module
+    /// node spans 1-1 (#190).
+    #[test]
+    fn a_changed_line_is_credited_to_the_innermost_symbol() {
+        let mut module = node("lib.rs", "lib.rs");
+        module.id = SymbolId::module("lib.rs");
+        module.kind = NodeKind::Module;
+        let mut container = node("lib.rs", "Adapter");
+        container.kind = NodeKind::Interface;
+        (container.span.start_line, container.span.end_line) = (5, 40);
+        let mut method = node("lib.rs", "Adapter.names");
+        (method.span.start_line, method.span.end_line) = (10, 14);
+        let mut field = node("lib.rs", "Adapter.kind");
+        field.kind = NodeKind::Field;
+        (field.span.start_line, field.span.end_line) = (6, 6);
+        let graph = InMemoryGraph::from_parts(
+            vec![module.clone(), container.clone(), method.clone(), field],
+            Vec::new(),
+        );
+        let row = |lines: Vec<(u32, u32)>| {
+            let changed = HashMap::from([("lib.rs".to_owned(), lines)]);
+            let r = review_focus(&graph, &changed, 10, "");
+            r.focus
+                .iter()
+                .map(|f| (f.node.name.clone(), f.changed_lines))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            row(vec![(1, 1)]),
+            vec![("lib.rs".to_owned(), 1)],
+            "top level"
+        );
+        assert_eq!(row(vec![(11, 12)]), vec![("Adapter.names".to_owned(), 2)]);
+        assert_eq!(
+            row(vec![(6, 6)]),
+            vec![("Adapter".to_owned(), 1)],
+            "a field's line belongs to its container"
+        );
+        let mut both = row(vec![(9, 11)]);
+        both.sort();
+        assert_eq!(
+            both,
+            vec![("Adapter".to_owned(), 1), ("Adapter.names".to_owned(), 2)],
+            "the container keeps only the line no member covers"
+        );
+    }
+
     /// A symbol with several definition sites is ordinary code — Elixir's
     /// multi-clause functions, a reopened class. Reading only the primary span made
     /// editing the second clause drop the function from the review entirely.
@@ -1194,9 +1282,16 @@ mod tests {
     /// touched this much" — on a real release diff that hid 22 of 37 (#41).
     #[test]
     fn review_reports_how_many_changed_symbols_the_budget_cut() {
-        let nodes: Vec<Node> = (0..5).map(|i| node("a.ts", &format!("f{i}"))).collect();
+        let nodes: Vec<Node> = (0..5)
+            .map(|i| {
+                let mut n = node("a.ts", &format!("f{i}"));
+                n.span.start_line = i + 1;
+                n.span.end_line = i + 1;
+                n
+            })
+            .collect();
         let graph = InMemoryGraph::from_parts(nodes, Vec::new());
-        let changed = HashMap::from([("a.ts".to_owned(), vec![(1, 1)])]);
+        let changed = HashMap::from([("a.ts".to_owned(), vec![(1, 5)])]);
 
         let r = review_focus(&graph, &changed, 2, "");
         assert_eq!(r.focus.len(), 2, "budget still truncates");
