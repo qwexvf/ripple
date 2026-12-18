@@ -21,8 +21,13 @@
 ; a call is an identifier immediately followed by a parenthesized group. A token
 ; matched by more than one of these keeps the most specific reading (see
 ; `parse::extract_refs`).
-(token_tree (identifier) @ref.call . (token_tree))
+;
+; The group must hold its own `(`: a paren pair is always a nested token tree, so
+; only a parenthesized one has it as a direct child. Any group at all also took
+; `if cond { … } else { … }` and `Point { x }`, calling `cond`, `else` and
+; `Point` (#198).
+(token_tree (identifier) @ref.call . (token_tree "("))
 (token_tree
-  (identifier) @ref.qualifier . "::" . (identifier) @ref.call . (token_tree))
+  (identifier) @ref.qualifier . "::" . (identifier) @ref.call . (token_tree "("))
 (token_tree
-  [(identifier) (self)] @ref.recv . "." . (identifier) @ref.member . (token_tree))
+  [(identifier) (self)] @ref.recv . "." . (identifier) @ref.member . (token_tree "("))
