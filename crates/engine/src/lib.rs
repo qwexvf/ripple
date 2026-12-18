@@ -42,7 +42,9 @@ pub const DEFAULT_LIMIT: usize = 3;
 /// `resolve` crates directly the way `ripple-cli` does.
 pub fn index(root: &Path) -> Result<InMemoryGraph> {
     let br = resolve::build(root)?;
-    Ok(InMemoryGraph::from_parts(br.nodes, br.edges))
+    let mut graph = InMemoryGraph::from_parts(br.nodes, br.edges);
+    graph.set_dangling(br.dangling);
+    Ok(graph)
 }
 
 /// Build one graph spanning several roots — e.g. a project plus its vendored
@@ -52,10 +54,9 @@ pub fn index(root: &Path) -> Result<InMemoryGraph> {
 /// function. See [`resolve::build_incremental`].
 pub fn index_roots(roots: &[PathBuf]) -> Result<InMemoryGraph> {
     let indexed = resolve::build_incremental(roots, &HashMap::new())?;
-    Ok(InMemoryGraph::from_parts(
-        indexed.result.nodes,
-        indexed.result.edges,
-    ))
+    let mut graph = InMemoryGraph::from_parts(indexed.result.nodes, indexed.result.edges);
+    graph.set_dangling(indexed.result.dangling);
+    Ok(graph)
 }
 
 /// Every route from any symbol named `from` to any symbol named `to`, along

@@ -420,3 +420,40 @@ pub(crate) fn missing_cochange(
         .collect();
     json!({ "shown": rows.len(), "total": missing.len(), "files": rows })
 }
+
+/// A reference to a name its in-repo target does not define, with the symbol
+/// holding it (#195).
+pub(crate) fn dangling_row(graph: &InMemoryGraph, d: &ir::Dangling) -> Value {
+    json!({
+        "name": d.name,
+        "reference": format!("{:?}", d.kind),
+        "confidence": d.confidence,
+        "module": d.module_path,
+        "line": d.site.start_line,
+        "holder": graph.get(d.src).map(|n| n.name.clone()),
+        "target_module": d.target_module,
+    })
+}
+
+/// Dangling references, cut to `limit` with the cut reported.
+pub(crate) fn dangling(graph: &InMemoryGraph, records: &[&ir::Dangling], limit: usize) -> Value {
+    let rows: Vec<Value> = records
+        .iter()
+        .take(limit)
+        .map(|d| dangling_row(graph, d))
+        .collect();
+    json!({ "shown": rows.len(), "total": records.len(), "dangling": rows })
+}
+
+/// Every dangling reference in the graph, most certain first.
+pub(crate) fn dangling_ranked(graph: &InMemoryGraph) -> Vec<&ir::Dangling> {
+    let mut records: Vec<&ir::Dangling> = graph.dangling().iter().collect();
+    records.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then(a.module_path.cmp(&b.module_path))
+            .then(a.site.start_line.cmp(&b.site.start_line))
+            .then(a.name.cmp(&b.name))
+    });
+    records
+}

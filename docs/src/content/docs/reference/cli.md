@@ -223,6 +223,12 @@ more changed symbols share one, it is said once in `notes` (printed under the he
 instead of on every row. The scores themselves are unchanged. A base git cannot resolve is an error naming
 it, never an empty review: a typo used to print "no changes to review" and exit 0.
 
+`dangling` lists references to names their in-repo target does not define (see
+`ripple dangling`) whose file is in the diff, or whose import names a file in the diff. The
+second kind is how a deleted function's callers show up: their imports in untouched files now
+name something that is gone. Use `--sync` on uncommitted work, or the records describe the
+last index.
+
 ## `ripple neighbors <symbol>`
 
 One hop, unranked. `--in` for callers and importers, `--out` for callees and imports;
@@ -277,6 +283,28 @@ than counted — which is why `ownership` reads `0.00` in a single-author reposi
 
 `bug` is the share of commits touching the file that matched a fix or revert pattern. It
 is a heuristic about commit messages, not a defect count.
+
+## `ripple dangling`
+
+References to a name their in-repo target does not define: an import of something the
+imported file neither defines nor re-exports, a call through such an import, or a member
+call on a namespace import (`import * as u`) whose file has no such member. In Python, JS,
+Ruby or Elixir each one is a runtime error nothing else reports. Most certain first:
+
+```
+dangling references, most certain first (2 of 2):
+  0.90  Import gone (src/app.ts:1)  → src/util.ts
+  0.90  Call gone (src/app.ts:5) in main  → src/util.ts
+```
+
+They are records, not edges: there is nothing to point an edge at. The confidence says how
+sure resolution is that the name is missing rather than reached a way it does not model:
+0.9 when the target defines and re-exports nothing else, 0.6 when it re-exports (a chain
+may carry the name), 0.5 for a language whose package search stands in for unmodelled
+re-exports (Rust's `pub use`), and 0.8 for a member on a namespace import. A name the target
+defines without exporting is not reported, nor a file that exports nothing ripple can see.
+`--budget` caps the rows (default 50); `--json` gives `{shown, total, dangling}`. `index`
+prints the count.
 
 ## `ripple parse <file>`
 

@@ -2663,3 +2663,121 @@ fn a_function_passed_as_a_value_is_referenced() {
         "a function passed along is not called here"
     );
 }
+
+/// A name the importing file defines itself is not reported missing. Rust's
+/// `use super::real` inside an inline `mod tests` names the file around it; the
+/// adapter maps `super` to the enclosing crate's root, and a file outside that
+/// crate's `src` then looked like an import of a name the crate lacks.
+#[test]
+fn an_import_of_a_name_the_file_defines_is_not_dangling() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        "pub fn other() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    let fixtures = tmp.path().join("tests/fixtures");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    std::fs::write(
+        fixtures.join("lib.rs"),
+        "pub fn real(x: u32) -> u32 { x + 1 }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             use super::real;\n\
+             use crate::gone;\n\
+             #[test]\n\
+             fn t() { assert_eq!(real(1), gone()); }\n\
+         }\n",
+    )
+    .unwrap();
+
+    let r = resolve::build(tmp.path()).unwrap();
+    let names: Vec<&str> = r.dangling.iter().map(|d| d.name.as_str()).collect();
+    assert!(
+        !names.contains(&"real"),
+        "defined in the file itself: {names:?}"
+    );
+    assert!(
+        names.contains(&"gone"),
+        "a name defined nowhere is still reported: {names:?}"
+    );
+}
+
+/// An import of a name its in-repo target does not define, and the calls through
+/// it, are kept as records (#195). They used to vanish: there is no node to point
+/// an edge at, so resolution dropped them and nothing reported the break.
+#[test]
+fn an_import_of_a_missing_name_is_recorded_as_dangling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("util.ts"),
+        "export function present() { return 1; }\n\
+         export function other() { return 2; }\n\
+         function hidden() { return 3; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("app.ts"),
+        "import { present, gone, hidden } from \"./util\";\n\
+         import * as u from \"./util\";\n\
+         export function main() {\n\
+           present();\n\
+           gone();\n\
+           u.missing();\n\
+           u.other();\n\
+           return hidden();\n\
+         }\n",
+    )
+    .unwrap();
+
+    let r = resolve::build(tmp.path()).unwrap();
+    let found: Vec<(ir::DanglingKind, &str, &str, &str)> = r
+        .dangling
+        .iter()
+        .map(|d| {
+            (
+                d.kind,
+                d.name.as_str(),
+                d.module_path.as_str(),
+                d.target_module.as_str(),
+            )
+        })
+        .collect();
+    use ir::DanglingKind::{Call, Import};
+    assert!(
+        found.contains(&(Import, "gone", "src/app.ts", "src/util.ts")),
+        "the import itself: {found:?}"
+    );
+    assert!(
+        found.contains(&(Call, "gone", "src/app.ts", "src/util.ts")),
+        "the call through it: {found:?}"
+    );
+    assert!(
+        found.contains(&(Call, "missing", "src/app.ts", "src/util.ts")),
+        "a member the namespace import's file lacks: {found:?}"
+    );
+    for fine in ["present", "other", "hidden"] {
+        assert!(
+            !found.iter().any(|(_, name, _, _)| *name == fine),
+            "{fine} is defined in util.ts, so it is not dangling: {found:?}"
+        );
+    }
+    let call = r
+        .dangling
+        .iter()
+        .find(|d| d.kind == Call && d.name == "gone")
+        .unwrap();
+    let main = r.nodes.iter().find(|n| n.name == "main").unwrap();
+    assert_eq!(
+        call.src, main.id,
+        "the call is held by the function it is in"
+    );
+}

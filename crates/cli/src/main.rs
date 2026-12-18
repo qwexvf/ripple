@@ -93,6 +93,7 @@ fn run() -> Result<()> {
         Some("review") => cmd_review(&args[1..]),
         Some("path") => cmd_path(&args[1..]),
         Some("risk") => cmd_risk(&args[1..]),
+        Some("dangling") => cmd_dangling(&args[1..]),
         Some("mcp") => cmd_mcp(&args[1..]),
         Some("daemon") => cmd_daemon(&args[1..]),
         Some("eval") => cmd_eval(&args[1..]),
@@ -106,7 +107,7 @@ fn run() -> Result<()> {
     }
 }
 
-const USAGE: &str = "usage:\n  ripple parse <file> [--json]\n  ripple index <path>... [--calls lsp [--calls-budget 120s]] [--debug]   (--calls lsp: call edges from a language server; --debug: per-phase timings to stderr)\n  ripple neighbors <symbol> [--in|--out] [--depth N] [--in-file <substr>] [--root <path>] [--json]\n  ripple locate [--] <task words...> [--budget N] [--root <path>] [--json] [--touches] [--debug]   (where do I start for this task? --touches: one-hop preview per hit)\n  ripple search [--] <words...> [--budget N] [--root <path>] [--json]   (symbols by name, best first)\n  ripple impact <symbol>... [--budget N] [--in-file <substr>] [--root <path>] [--json] [--verify lsp] [--sync]\n  ripple review [<base>] [--budget N] [--root <path>] [--json] [--verify lsp] [--sync]\n    --sync   (rebuild from the working tree in memory before answering, so edits since the last index are reflected — no re-index, nothing persisted)\n    --verify lsp [--verify-budget 2s] [--floor-contradicted|--drop-contradicted]  (upgrade call edges from a language server)\n  ripple path <from> <to> [--depth 6] [--limit 3] [--root <path>] [--json]   (how does A reach B?)\n  ripple risk <symbol|file> [--root <path>] [--json]\n  ripple mcp [--root <path>]   (MCP server over stdio for AI agents)\n  ripple daemon [run] [--max-resident 8]   (resident, file-watching index server; systemd-friendly)\n    ripple daemon register <path> | status | stop   (talk to a running daemon over its socket)\n  ripple eval [--commits N] [--skip N] [--weights <spec>] [--root <path>]   (held-out co-change recall)\n    --risk                                        (do the risk terms rank the files a later fix touched?)\n    --review [--budget N] [--cases N] [--converge 0.6] [--escape-days 7] [--max-introducer-files 40]   (does review rank the defective symbol within the change that introduced it? bulk introducers dropped)\n    --vs-grep [--budget N] [--commits N]   (does the blast radius beat grep at predicting co-change, and at what token cost?)\n    --oracle lsp [--sample N] [--granularity function|file]   (agree with a language server?)\n  ripple stats [--transcripts <dir>] [--project <substr>] [--exclude <substr>] [--days N] [--arms <file>] [--json]   (ripple vs text search in Claude Code transcripts: tokens read, results used)\n  ripple lsp doctor [--root <path>] [--budget 10s] [--json]   (are language servers usable here?)\n  ripple lsp trust [--root <path>]   (allow this repo's own .ripple/lsp.json to launch servers)\n  ripple --help\n  ripple --version";
+const USAGE: &str = "usage:\n  ripple parse <file> [--json]\n  ripple index <path>... [--calls lsp [--calls-budget 120s]] [--debug]   (--calls lsp: call edges from a language server; --debug: per-phase timings to stderr)\n  ripple neighbors <symbol> [--in|--out] [--depth N] [--in-file <substr>] [--root <path>] [--json]\n  ripple locate [--] <task words...> [--budget N] [--root <path>] [--json] [--touches] [--debug]   (where do I start for this task? --touches: one-hop preview per hit)\n  ripple search [--] <words...> [--budget N] [--root <path>] [--json]   (symbols by name, best first)\n  ripple impact <symbol>... [--budget N] [--in-file <substr>] [--root <path>] [--json] [--verify lsp] [--sync]\n  ripple review [<base>] [--budget N] [--root <path>] [--json] [--verify lsp] [--sync]\n    --sync   (rebuild from the working tree in memory before answering, so edits since the last index are reflected — no re-index, nothing persisted)\n    --verify lsp [--verify-budget 2s] [--floor-contradicted|--drop-contradicted]  (upgrade call edges from a language server)\n  ripple path <from> <to> [--depth 6] [--limit 3] [--root <path>] [--json]   (how does A reach B?)\n  ripple risk <symbol|file> [--root <path>] [--json]\n  ripple dangling [--budget N] [--root <path>] [--json]   (references to names their in-repo target does not define)\n  ripple mcp [--root <path>]   (MCP server over stdio for AI agents)\n  ripple daemon [run] [--max-resident 8]   (resident, file-watching index server; systemd-friendly)\n    ripple daemon register <path> | status | stop   (talk to a running daemon over its socket)\n  ripple eval [--commits N] [--skip N] [--weights <spec>] [--root <path>]   (held-out co-change recall)\n    --risk                                        (do the risk terms rank the files a later fix touched?)\n    --review [--budget N] [--cases N] [--converge 0.6] [--escape-days 7] [--max-introducer-files 40]   (does review rank the defective symbol within the change that introduced it? bulk introducers dropped)\n    --vs-grep [--budget N] [--commits N]   (does the blast radius beat grep at predicting co-change, and at what token cost?)\n    --oracle lsp [--sample N] [--granularity function|file]   (agree with a language server?)\n  ripple stats [--transcripts <dir>] [--project <substr>] [--exclude <substr>] [--days N] [--arms <file>] [--json]   (ripple vs text search in Claude Code transcripts: tokens read, results used)\n  ripple lsp doctor [--root <path>] [--budget 10s] [--json]   (are language servers usable here?)\n  ripple lsp trust [--root <path>]   (allow this repo's own .ripple/lsp.json to launch servers)\n  ripple --help\n  ripple --version";
 
 /// Where `root`'s own database would live.
 fn own_db_path(root: &Path) -> PathBuf {
@@ -348,6 +349,7 @@ fn index_project(roots: &[PathBuf], lsp_calls: Option<std::time::Duration>) -> R
     })?;
     let mut nodes = indexed.result.nodes;
     let mut edges = indexed.result.edges;
+    let dangling = indexed.result.dangling;
 
     // git overlay per root (best-effort), namespaced to match module paths
     let git_span = ir::timing::start("git_overlay_mine");
@@ -441,7 +443,7 @@ fn index_project(roots: &[PathBuf], lsp_calls: Option<std::time::Duration>) -> R
     // one transaction: a crash between these three would leave the graph, the
     // extract cache and the roots describing different indexes
     ir::timing::step("write_index", || {
-        store.write_index(&nodes, &edges, &indexed.files, &indexed.roots)
+        store.write_index(&nodes, &edges, &dangling, &indexed.files, &indexed.roots)
     })?;
     write_index_pointers(&roots[0], &indexed.roots)?;
     for (_, root) in &indexed.roots {
@@ -474,6 +476,13 @@ fn index_project(roots: &[PathBuf], lsp_calls: Option<std::time::Duration>) -> R
         summary.push_str(&format!(
             "\n  cross-service: {unmatched} consumer selection(s) matched no provider, \
              {unused} provider key(s) nothing consumes"
+        ));
+    }
+    if !dangling.is_empty() {
+        summary.push_str(&format!(
+            "\n  dangling: {} reference(s) to a name their in-repo target does not define \
+             (`ripple dangling` lists them)",
+            dangling.len()
         ));
     }
     if !dropped.is_empty() {
@@ -1212,7 +1221,11 @@ fn write_index_pointers(primary: &Path, roots: &[(String, PathBuf)]) -> Result<(
 /// One function on purpose: the two surfaces had drifted, and the MCP one — the
 /// surface an agent actually reads — was missing every fix the CLI had gained
 /// (namespacing, `total`, `changed_lines`, `untested_known`).
-fn review_payload(r: &query::ReviewResult, commits: &HashMap<String, u32>) -> Value {
+fn review_payload(
+    r: &query::ReviewResult,
+    commits: &HashMap<String, u32>,
+    graph: &InMemoryGraph,
+) -> Value {
     json!({
         "focus": r.focus.iter().map(|f| payload::row(&f.node, json!({
             "lines": [f.node.span.start_line, f.node.span.end_line],
@@ -1231,6 +1244,7 @@ fn review_payload(r: &query::ReviewResult, commits: &HashMap<String, u32>) -> Va
         // and without this it cannot tell "nothing untested" from "cannot tell" (#36)
         "untested_known": r.tests_known,
         "tests_to_run": payload::tests_to_run(&r.tests_to_run),
+        "dangling": payload::dangling(graph, &r.dangling.iter().collect::<Vec<_>>(), usize::MAX),
     })
 }
 
@@ -1668,7 +1682,10 @@ fn verify_upgrade(
     store
         .write(&nodes, &outcome.edges)
         .context("persisting verified edges")?;
-    Ok(InMemoryGraph::from_parts(nodes, outcome.edges))
+    // a server grades call edges; it says nothing about names that are missing
+    let mut upgraded = InMemoryGraph::from_parts(nodes, outcome.edges);
+    upgraded.set_dangling(graph.dangling().to_vec());
+    Ok(upgraded)
 }
 
 /// `churn,bug,ownership,fanout` — four numbers, for grading a candidate weighting.
@@ -2191,6 +2208,7 @@ fn build_indexed_graph_incremental(
     let indexed = resolve::build_incremental(roots, cached)?;
     let mut nodes = indexed.result.nodes;
     let mut edges = indexed.result.edges;
+    let dangling = indexed.result.dangling;
 
     let mut git = overlay::GitOverlay::default();
     for (tag, root) in &indexed.roots {
@@ -2228,7 +2246,9 @@ fn build_indexed_graph_incremental(
     edges.append(&mut test_edges);
 
     overlay::score_structure(&mut nodes, &edges);
-    Ok(InMemoryGraph::from_parts(nodes, edges))
+    let mut graph = InMemoryGraph::from_parts(nodes, edges);
+    graph.set_dangling(dangling);
+    Ok(graph)
 }
 
 /// The graph a query answers from. Plain: the durable snapshot as last indexed.
@@ -3143,6 +3163,13 @@ fn mcp_tools() -> Value {
             "inputSchema": obj(json!({ "from": { "type": "string" }, "to": { "type": "string" } }), json!(["from", "to"]))
         },
         {
+            "name": "dangling",
+            "description": "References to names their in-repo target does not define: an import of something the imported file neither defines nor re-exports, or a call through one. Most certain first, each with a confidence. A runtime error in dynamic languages that nothing else reports.",
+            "inputSchema": obj(json!({
+                "budget": { "type": "integer", "description": "max rows (default 50)" }
+            }), json!([]))
+        },
+        {
             "name": "reindex",
             "description": "Rebuild the graph from the current source (call after editing code so results aren't stale).",
             "inputSchema": obj(json!({}), json!([]))
@@ -3453,7 +3480,7 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                 usize_arg("budget", 15),
                 &tag,
             );
-            Ok(review_payload(&r, &commit_counts(root, &tag)))
+            Ok(review_payload(&r, &commit_counts(root, &tag), graph))
         }
         "neighbors" => {
             let sym = str_arg("symbol").ok_or("symbol required")?;
@@ -3498,6 +3525,10 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
             let (depth, limit) = (usize_arg("depth", 6), usize_arg("limit", 3));
             let (routes, total) = payload::routes(graph, &starts, &targets, depth, limit);
             Ok(payload::paths(&routes, total, lookups))
+        }
+        "dangling" => {
+            let records = payload::dangling_ranked(graph);
+            Ok(payload::dangling(graph, &records, usize_arg("budget", 50)))
         }
         "explain_edge" => {
             let from = str_arg("from").ok_or("from required")?;
@@ -3558,7 +3589,7 @@ fn cmd_review(args: &[String]) -> Result<()> {
     if json {
         let doc = json_answer(
             &store,
-            review_payload(&r, &commit_counts(&root, &tag)),
+            review_payload(&r, &commit_counts(&root, &tag), &graph),
             args.iter().any(|a| a == "--sync"),
         );
         println!("{}", serde_json::to_string_pretty(&doc)?);
@@ -3604,6 +3635,12 @@ fn cmd_review(args: &[String]) -> Result<()> {
                 );
             }
         }
+        if !r.dangling.is_empty() {
+            println!("\n⚠ references to names their in-repo target does not define:");
+            for d in r.dangling.iter().take(8) {
+                println!("{}", dangling_line(&graph, d));
+            }
+        }
         if !r.missing_cochange.is_empty() {
             let commits = commit_counts(&root, &tag);
             let shown = r.missing_cochange.len().min(8);
@@ -3621,6 +3658,57 @@ fn cmd_review(args: &[String]) -> Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// One human line for a dangling reference.
+fn dangling_line(graph: &InMemoryGraph, d: &ir::Dangling) -> String {
+    let holder = graph
+        .get(d.src)
+        .map(|n| format!(" in {}", n.name))
+        .unwrap_or_default();
+    format!(
+        "  {:.2}  {:?} {} ({}:{}){holder}  → {}",
+        d.confidence, d.kind, d.name, d.module_path, d.site.start_line, d.target_module
+    )
+}
+
+/// `ripple dangling`: every reference to a name its in-repo target does not
+/// define, most certain first (#195).
+fn cmd_dangling(args: &[String]) -> Result<()> {
+    let json = args.iter().any(|a| a == "--json");
+    let root: PathBuf = flag_value(args, "--root").map_or_else(|| ".".into(), PathBuf::from);
+    let budget: usize = flag_value(args, "--budget")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50);
+    let store = RedbStore::open(db_path(&root)?);
+    let graph = store.load()?;
+    let records = payload::dangling_ranked(&graph);
+    if json {
+        let doc = json_answer(&store, payload::dangling(&graph, &records, budget), false);
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
+    if records.is_empty() {
+        println!(
+            "no dangling references: every import of an indexed file names something it defines"
+        );
+        return Ok(());
+    }
+    let shown = records.len().min(budget);
+    let cut = records.len() - shown;
+    let note = if cut > 0 {
+        format!(" — {cut} more cut by --budget {budget}")
+    } else {
+        String::new()
+    };
+    println!(
+        "dangling references, most certain first ({shown} of {}){note}:",
+        records.len()
+    );
+    for d in &records[..shown] {
+        println!("{}", dangling_line(&graph, d));
     }
     Ok(())
 }
@@ -4302,13 +4390,18 @@ mod tests {
                 nearest_test: None,
             }],
             total: 9,
+            dangling: Vec::new(),
             missing_cochange: Vec::new(),
             untested: vec![node],
             tests_to_run: Vec::new(),
             notes: Vec::new(),
             tests_known: true,
         };
-        let v = review_payload(&r, &HashMap::new());
+        let v = review_payload(
+            &r,
+            &HashMap::new(),
+            &InMemoryGraph::from_parts(Vec::new(), Vec::new()),
+        );
         assert_eq!(v["total"], 9, "the pre-truncation count survives (#41)");
         assert_eq!(v["untested_known"], true, "tested vs unknowable (#36)");
         assert_eq!(v["focus"][0]["changed_lines"], 7);
