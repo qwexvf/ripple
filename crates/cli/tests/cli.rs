@@ -253,3 +253,91 @@ fn review_against_a_missing_rev_is_an_error() {
     assert!(err.contains("no-such-rev"), "{err}");
     assert!(ripple(&["review", "--root", root]).status.success());
 }
+
+/// Ask `ripple mcp` a list of tool calls and return each answer's JSON document.
+fn mcp_answers(root: &str, calls: &[(&str, serde_json::Value)]) -> Vec<serde_json::Value> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ripple"))
+        .args(["mcp", "--root", root])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run ripple mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    for (i, (name, args)) in calls.iter().enumerate() {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0", "id": i, "method": "tools/call",
+            "params": { "name": name, "arguments": args },
+        });
+        writeln!(stdin, "{req}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| {
+            let resp: serde_json::Value = serde_json::from_str(l).unwrap();
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no result: {resp}"));
+            serde_json::from_str(text).unwrap()
+        })
+        .collect()
+}
+
+/// `--json` and MCP answer the same question with the same document. They were
+/// built separately and drifted: MCP lost the lookup rule, line numbers and
+/// truncation counts the CLI had (#188).
+#[test]
+fn cli_json_and_mcp_give_the_same_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("a.ts"),
+        "export function loadUser(id: string) {}\n\nexport function main() {\n  loadUser(\"a\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("b.ts"),
+        "import { main } from \"./a\";\nexport function boot() {\n  main();\n}\n",
+    )
+    .unwrap();
+    let root = tmp.path().to_str().unwrap();
+    assert!(ripple(&["index", root]).status.success());
+    let cli = |args: &[&str]| -> serde_json::Value {
+        let mut all = args.to_vec();
+        all.extend(["--json", "--root", root]);
+        let out = ripple(&all);
+        assert!(out.status.success(), "{all:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    use serde_json::json;
+    let answers = mcp_answers(
+        root,
+        &[
+            ("impact", json!({"symbol": "loadUser"})),
+            ("neighbors", json!({"symbol": "loadUser", "direction": "in"})),
+            ("risk", json!({"target": "main"})),
+            ("path", json!({"from": "boot", "to": "loadUser"})),
+            ("search", json!({"query": "load user", "limit": 20})),
+        ],
+    );
+    let expected = [
+        cli(&["impact", "loadUser"]),
+        cli(&["neighbors", "loadUser", "--in"]),
+        cli(&["risk", "main"]),
+        cli(&["path", "boot", "loadUser"]),
+        cli(&["search", "load", "user"]),
+    ];
+    for (mcp, cli) in answers.iter().zip(&expected) {
+        assert_eq!(mcp, cli);
+    }
+
+    let impact = &answers[0];
+    assert_eq!(impact["lookups"][0]["match"], "exact");
+    let main = &impact["hits"][0];
+    assert_eq!(main["symbol"], "main");
+    assert_eq!(main["line"], 3, "definition line");
+    assert_eq!(main["site_line"], 4, "where it calls loadUser");
+    assert_eq!(answers[3]["total"], 1);
+}
