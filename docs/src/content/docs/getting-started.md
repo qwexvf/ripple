@@ -57,24 +57,27 @@ ripple impact link
 ```
 
 ```
-blast radius of link — 20 of 26 hits (ranked) — 6 more cut by --budget 20:
-  1.55  Calls<0.81> build_incremental (crates/resolve/src/lib.rs)
-  1.25  Calls<0.65> build (crates/resolve/src/lib.rs)
-  0.95  Calls<0.51> index_project (crates/cli/src/main.rs)
-  0.82  Calls<0.51> resolves_bare_calls_through_an_elixir_import (crates/resolve/tests/build.rs)
-  0.74  Calls<0.42> cmd_mcp (crates/cli/src/main.rs)
+blast radius of link — 20 of 110 hits (ranked) — 90 more cut by --budget 20:
+  1.58  Calls<0.95> d1 build_incremental (crates/resolve/src/lib.rs:133)
+  1.10  Calls<0.90> d2 build (crates/resolve/src/lib.rs:117)
+  1.00  Calls<0.71> d2 index_project (crates/cli/src/main.rs:339)
+  0.96  Calls<0.71> d2 build_indexed_graph_incremental (crates/cli/src/main.rs:2223)
+  0.78  Calls<0.68> d3 load_current (crates/cli/src/main.rs:2280)
   ...
 ```
 
 Read the columns left to right:
 
-- **`1.55`** — the ranking key: how much of the change's weight reaches this symbol,
-  scaled by how risky the symbol itself is. This is the whole point; a flat set of
-  26 dependents would not tell you to look at `build_incremental` first.
-- **`Calls<0.81>`** — the edge kind it arrived on and the confidence. `1.0` means
+- **`1.58`** — the ranking key: how much of the change's weight reaches this symbol
+  (decaying with every hop), scaled by how risky the symbol itself is. This is the
+  whole point; a flat set of 110 dependents would not tell you to look at
+  `build_incremental` first.
+- **`Calls<0.95>`** — the edge kind it arrived on and the confidence that the
+  dependency exists: the product of the edge confidences along the path. `1.0` means
   extracted directly from source. Anything lower is inferred, and ripple splits
   confidence across ambiguous candidates rather than inventing one edge.
-- **`20 of 26 hits ... 6 more cut by --budget 20`** — the truncation is stated. It is
+- **`d1`** is the depth: `d1` calls your symbol directly, `d2` calls something that does.
+- **`20 of 110 hits ... 90 more cut by --budget 20`** — the truncation is stated. It is
   never silent, which matters when an agent is consuming this.
 
 A `ChangesWith` line in that list is the interesting case: it is a place that has no

@@ -853,7 +853,8 @@ fn cmd_impact(args: &[String]) -> Result<()> {
                 serde_json::json!({
                     "symbol": h.node.name, "module": h.node.module_path,
                     "kind": format!("{:?}", h.node.kind),
-                    "score": h.score, "weight": h.weight, "depth": h.depth,
+                    "score": h.score, "weight": h.weight, "confidence": h.confidence,
+                    "depth": h.depth,
                     "via": format!("{:?}", h.via), "risk": h.node.risk.composite,
                     "from": parent.map(|n| n.name.clone()),
                     "from_module": parent.map(|n| n.module_path.clone()),
@@ -1506,12 +1507,18 @@ fn clone_hop(h: &store::Hop) -> store::Hop {
 /// otherwise print as byte-identical blocks with different contents (#37).
 /// One line of `impact`'s human output. Shared with `eval --vs-grep`, which prices
 /// the answer by the text an agent reads.
+///
+/// `Kind<n>` is the confidence that the dependency exists, the same thing it
+/// means in `neighbors` and `path`. It used to print the decayed ranking weight,
+/// so a direct call extracted at 0.95 read 0.81 (#187); the weight is already in
+/// the score.
 fn impact_line(h: &query::ImpactHit) -> String {
     format!(
-        "  {:.2}  {:?}<{:.2}> {}",
+        "  {:.2}  {:?}<{:.2}> d{} {}",
         h.score,
         h.via,
-        h.weight,
+        h.confidence,
+        h.depth,
         hit_name(&h.node)
     )
 }
@@ -3464,7 +3471,8 @@ fn mcp_call(session: &mut McpSession, params: Option<&Value>) -> Result<Value, S
                     let parent = graph.get(h.from);
                     json!({
                         "symbol": h.node.name, "module": h.node.module_path,
-                        "score": h.score, "weight": h.weight, "depth": h.depth,
+                        "score": h.score, "weight": h.weight, "confidence": h.confidence,
+                        "depth": h.depth,
                         "via": format!("{:?}", h.via), "risk": h.node.risk.composite,
                         "from": parent.map(|n| n.name.clone()),
                         "from_module": parent.map(|n| n.module_path.clone()),

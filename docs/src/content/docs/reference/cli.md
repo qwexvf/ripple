@@ -179,8 +179,12 @@ The risk-ranked blast radius: what depends on this symbol, ordered by how much o
 change reaches it scaled by how risky it is. Accepts more than one symbol to model a
 multi-symbol change.
 
-Each line carries its edge kind, that edge's confidence, the depth it was found at, and
-the file and line it lives on. `--budget` defaults to 20.
+Each line carries the edge kind it was reached by, the confidence that the dependency
+exists (the product of the edge confidences along the path, so the edge's own at depth 1),
+the depth it was found at (`d1`, `d2`, ...), and the file and line it lives on. The score
+on the left is the ranking key: the propagated weight, which also decays per hop, times
+the symbol's risk. `--json` carries `confidence`, `weight` and `depth` separately.
+`--budget` defaults to 20.
 
 A name that matches several symbols exactly seeds all of them and says so — six unrelated
 `run`s across three languages produce one union that otherwise reads like one symbol's

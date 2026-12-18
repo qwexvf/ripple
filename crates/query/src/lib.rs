@@ -11,8 +11,14 @@ use store::InMemoryGraph;
 /// One node reached by a change, with how strongly it's impacted.
 pub struct ImpactHit {
     pub node: Node,
-    /// propagated reachability weight in (0,1]
+    /// propagated reachability weight in (0,1]: confidence × edge-kind factor ×
+    /// per-hop decay, along the best path. A ranking input, not a certainty.
     pub weight: f32,
+    /// How sure the graph is that this dependency exists at all: the product of
+    /// the edge confidences along the same best path (the edge's own confidence
+    /// at depth 1). Unlike `weight` it carries no decay, so a direct call
+    /// extracted at 0.95 reads 0.95 rather than 0.81 (#187).
+    pub confidence: f32,
     /// weight × (1 + risk.composite) — the ranking key
     pub score: f32,
     pub depth: usize,
@@ -68,31 +74,40 @@ fn kind_weight(kind: EdgeKind) -> f32 {
 /// deterministic. (A tie node's reported `depth`/`via` provenance may vary when
 /// two equal-weight paths reach it; the score and order do not.)
 pub fn impact(graph: &InMemoryGraph, seeds: &[SymbolId], budget: usize) -> Impact {
-    // best propagated weight + (depth, via, from) provenance per reached node
-    let mut best: HashMap<SymbolId, (f32, usize, EdgeKind, SymbolId)> = HashMap::new();
+    // best propagated weight + (depth, via, from, confidence) per reached node
+    let mut best: HashMap<SymbolId, (f32, usize, EdgeKind, SymbolId, f32)> = HashMap::new();
     let mut heap: BinaryHeap<QItem> = BinaryHeap::new();
     for &s in seeds {
         heap.push(QItem {
             weight: 1.0,
             id: s,
             depth: 0,
+            confidence: 1.0,
         });
     }
 
-    while let Some(QItem { weight, id, depth }) = heap.pop() {
+    while let Some(QItem {
+        weight,
+        id,
+        depth,
+        confidence,
+    }) = heap.pop()
+    {
         // dependents = edges pointing INTO `id`
         for e in graph.in_edges(id) {
-            let w = weight * e.confidence.max(0.0) * kind_weight(e.kind) * DECAY;
+            let c = e.confidence.max(0.0);
+            let w = weight * c * kind_weight(e.kind) * DECAY;
             if w < EPSILON {
                 continue;
             }
             let improved = best.get(&e.src).is_none_or(|&(bw, ..)| w > bw);
             if improved {
-                best.insert(e.src, (w, depth + 1, e.kind, id));
+                best.insert(e.src, (w, depth + 1, e.kind, id, confidence * c));
                 heap.push(QItem {
                     weight: w,
                     id: e.src,
                     depth: depth + 1,
+                    confidence: confidence * c,
                 });
             }
         }
@@ -103,12 +118,13 @@ pub fn impact(graph: &InMemoryGraph, seeds: &[SymbolId], budget: usize) -> Impac
     let mut hits: Vec<ImpactHit> = best
         .into_iter()
         .filter(|(id, _)| !seed_set.contains(id))
-        .filter_map(|(id, (weight, depth, via, from))| {
+        .filter_map(|(id, (weight, depth, via, from, confidence))| {
             let node = graph.get(id)?.clone();
             let score = weight * (1.0 + node.risk.composite);
             Some(ImpactHit {
                 node,
                 weight,
+                confidence,
                 score,
                 depth,
                 via,
@@ -860,6 +876,8 @@ struct QItem {
     weight: f32,
     id: SymbolId,
     depth: usize,
+    /// product of edge confidences along the path that pushed this item
+    confidence: f32,
 }
 impl PartialEq for QItem {
     fn eq(&self, o: &Self) -> bool {
@@ -930,6 +948,27 @@ mod tests {
             site: span(),
             source: ir::EdgeSource::Extracted,
         }
+    }
+
+    /// A direct call extracted at 0.95 has to read 0.95, not the decayed ranking
+    /// weight, and a two-hop dependency multiplies the confidences of both edges
+    /// without any decay (#187).
+    #[test]
+    fn impact_confidence_is_the_path_product_without_decay() {
+        let (a, b, c) = (node("a.ts", "a"), node("b.ts", "b"), node("c.ts", "c"));
+        let graph = InMemoryGraph::from_parts(
+            vec![a.clone(), b.clone(), c.clone()],
+            vec![
+                edge(&b, &a, EdgeKind::Calls, 0.95),
+                edge(&c, &b, EdgeKind::Calls, 0.5),
+            ],
+        );
+        let imp = impact(&graph, &[a.id], 10);
+        let hit = |n: &Node| imp.hits.iter().find(|h| h.node.id == n.id).unwrap();
+        assert!((hit(&b).confidence - 0.95).abs() < 1e-6);
+        assert!(hit(&b).weight < hit(&b).confidence, "weight decays");
+        assert!((hit(&c).confidence - 0.475).abs() < 1e-6);
+        assert_eq!(hit(&c).depth, 2);
     }
 
     /// The front-to-DB question: a page reaches a table through a resolver and a

@@ -81,15 +81,17 @@ start here for "add a new language adapter" — 5 of 215 candidates:
   Function adapter_for (crates/lang/src/lib.rs:283)   9 dependents
   ...
 
-$ ripple impact registry --budget 5
-blast radius of registry — 5 of 75 hits (ranked):
-  1.40  Calls<0.81> for_path (crates/lang/src/lib.rs:295)
-  0.89  Calls<0.51> cmd_parse (crates/cli/src/main.rs:172)
+$ ripple impact registry --in-file lang/src/lib.rs --budget 5
+blast radius of registry — 5 of 185 hits (ranked) — 180 more cut by --budget 5:
+  1.36  Calls<0.95> d1 registry_fingerprint (crates/lang/src/lib.rs:461)
+  1.36  Calls<0.95> d1 for_path (crates/lang/src/lib.rs:494)
+  0.99  Calls<0.71> d2 extract_cache_key (crates/parse/src/schema.rs:41)
   ...
 ```
 
-Each ranked line has a score and a confidence (`Calls<0.81>`), so an inferred edge never
-looks more certain than it is. Add `--json` to any query for machine output, `--root <path>`
+Each ranked line has a score, the confidence that the dependency exists (`Calls<0.95>`,
+the product of the edge confidences along the path) and its depth (`d1` is a direct
+dependent), so an inferred edge never looks more certain than it is. Add `--json` to any query for machine output, `--root <path>`
 to query a repo you're not in, and `--budget N` to cap the size of the answer.
 
 ### The commands
