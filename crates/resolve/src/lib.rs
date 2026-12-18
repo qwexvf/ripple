@@ -8,9 +8,9 @@
 //! become candidate edges at confidence 1/N.
 
 use anyhow::{Context, Result};
-use ir::{Edge, EdgeKind, EdgeSource, Node, NodeKind, Span, SymbolId};
+use ir::{Dangling, DanglingKind, Edge, EdgeKind, EdgeSource, Node, NodeKind, Span, SymbolId};
 use lang::LanguageAdapter;
-use parse::{CachedFile, Queries, Receiver, RefKind};
+use parse::{CachedFile, Queries, Receiver, RefKind, RefRec};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -75,6 +75,11 @@ const CONF_TYPED_RECEIVER: f32 = 0.85; // typed param x: X → x.m() → X.m
 const CONF_CANDIDATE: f32 = 0.6; // by-name member fallback (before the 1/N split)
 const CONF_QUALIFIED_OWNER: f32 = 0.9; // `Client::new()` → a `new` defined on `Client`
 const CONF_QUALIFIED_NAME: f32 = 0.75; // `resolve::link()` → a `link` defined elsewhere
+                                       // how sure a dangling record is that the name is missing, not merely unmodelled
+const DANGLING_PLAIN: f32 = 0.9; // the target defines things and re-exports nothing
+const DANGLING_BARREL: f32 = 0.6; // the target re-exports: a chain may hide the name
+const DANGLING_PACKAGE: f32 = 0.5; // the adapter searches packages (`pub use` is unmodelled)
+const DANGLING_MEMBER: f32 = 0.8; // `ns.f()` on a namespace import with no `f`
 /// A bare call matched against the whole project's file-scope names, in a language
 /// whose adapter says unqualified calls resolve globally (C/C++ external linkage —
 /// see `LanguageAdapter::bare_calls_resolve_globally`). Priced below
@@ -92,6 +97,8 @@ const MAX_PATH_CANDIDATES: usize = 4;
 pub struct BuildResult {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    /// References whose in-repo target does not define the name (#195).
+    pub dangling: Vec<Dangling>,
     pub files_indexed: usize,
 }
 
@@ -215,7 +222,7 @@ pub fn build_incremental(
     idx_span.stop(nodes.len());
 
     let link_span = ir::timing::start("link");
-    let (edges, external_nodes) = link(&all_files, &file_root, &index, &registry, &ws);
+    let (edges, external_nodes, dangling) = link(&all_files, &file_root, &index, &registry, &ws);
     link_span.stop(edges.len());
     // external-import binding mints nodes for out-of-root symbols during `link`
     nodes.extend(external_nodes);
@@ -229,6 +236,7 @@ pub fn build_incremental(
             files_indexed: all_files.len(),
             nodes,
             edges,
+            dangling,
         },
         files: all_files,
         roots: used_roots,
@@ -628,7 +636,7 @@ fn link(
     idx: &DefIndex,
     registry: &[Box<dyn LanguageAdapter>],
     ws: &Workspaces,
-) -> (Vec<Edge>, Vec<Node>) {
+) -> (Vec<Edge>, Vec<Node>, Vec<Dangling>) {
     let mut sink = LinkSink::default();
     // a barrel file has to be looked up by path when an import lands on it
     let by_path: HashMap<&Path, &CachedFile> =
@@ -652,7 +660,16 @@ fn link(
     // but a stable node list keeps two indexes of one tree comparable
     let mut external_nodes: Vec<Node> = sink.externals.into_values().collect();
     external_nodes.sort_by_key(|n| n.id.0);
-    (sink.edges, external_nodes)
+    let mut dangling = sink.dangling;
+    dangling.sort_by(|a, b| {
+        (&a.module_path, a.site.start_line, a.site.start_col, &a.name).cmp(&(
+            &b.module_path,
+            b.site.start_line,
+            b.site.start_col,
+            &b.name,
+        ))
+    });
+    (sink.edges, external_nodes, dangling)
 }
 
 /// A call that reaches a class also reaches its constructor (`Cls()` runs
@@ -718,6 +735,7 @@ fn credit_constructors(
 struct LinkSink {
     edges: Vec<Edge>,
     externals: HashMap<SymbolId, Node>,
+    dangling: Vec<Dangling>,
 }
 
 impl LinkSink {
@@ -757,6 +775,12 @@ struct ImportScope {
     /// local name → the file whose default export it imports, so `worker.fetch()`
     /// can reach a member of an `export default { fetch() {} }` object (#149)
     default_imports: HashMap<String, PathBuf>,
+    /// local name → (module path, confidence) of an in-repo file the import named
+    /// and that does not define the name: a call through it is dangling (#195)
+    dangling: HashMap<String, (String, f32)>,
+    /// local name → (file, module path), for a namespace import of a file whose
+    /// exports are all its own (no re-exports), so a member it lacks is missing
+    known_modules: HashMap<String, (PathBuf, String)>,
 }
 
 /// Id of the external module (dep-key) node. Kept in sync with
@@ -939,6 +963,12 @@ fn resolve_imports(
             // the file's module node is the honest target
             scope.modules.insert(imp.local_name.clone(), target.clone());
             if let Some(m) = by_path.get(target.as_path()) {
+                if m.extract.reexports.is_empty() && m.extract.defs.iter().any(|d| d.is_exported) {
+                    scope.known_modules.insert(
+                        imp.local_name.clone(),
+                        (target.clone(), m.module_path.clone()),
+                    );
+                }
                 let dst = module_symbol(&m.module_path);
                 sink.edges.push(Edge {
                     src: module_id,
@@ -977,7 +1007,32 @@ fn resolve_imports(
             None => Vec::new(),
         };
         match candidates.as_slice() {
-            [] => continue,
+            [] => {
+                // a default import of a file with no marked default may be
+                // CommonJS or `export =`, which nothing here models
+                let named = !imp.imported_name.is_empty() && imp.imported_name != "default";
+                let landed = by_path.get(target.as_path()).filter(|_| named);
+                let searches = adapter.unexported_import_searches_package();
+                if let Some(t) = landed {
+                    if let Some(confidence) =
+                        dangling_confidence(f, t, &imp.imported_name, by_path, searches)
+                    {
+                        scope
+                            .dangling
+                            .insert(imp.local_name.clone(), (t.module_path.clone(), confidence));
+                        sink.dangling.push(Dangling {
+                            src: module_id,
+                            module_path: f.module_path.clone(),
+                            name: imp.imported_name.clone(),
+                            target_module: t.module_path.clone(),
+                            kind: DanglingKind::Import,
+                            site: imp.site,
+                            confidence,
+                        });
+                    }
+                }
+                continue;
+            }
             [sym] => {
                 scope.bindings.insert(imp.local_name.clone(), *sym);
             }
@@ -1000,6 +1055,77 @@ fn resolve_imports(
         }
     }
     scope
+}
+
+/// How sure resolution is that `name` really is missing from `target`, or `None`
+/// when it cannot tell.
+///
+/// Only a claim worth making is made. A file that exports nothing is one whose
+/// exports this adapter does not see. `from pkg import sub` and Rust's
+/// `use crate::store` name a module beside the target, not a symbol in it. A
+/// target that re-exports may pass the name through a chain resolution did not
+/// follow, and an adapter that searches packages does so because `pub use` is not
+/// modelled; both lower the confidence rather than drop the record.
+///
+/// A name the importing file defines itself is no claim either: the path may name
+/// that very file in a way the adapter does not model, as Rust's `use super::x`
+/// does from an inline `mod tests`.
+fn dangling_confidence(
+    importer: &CachedFile,
+    target: &CachedFile,
+    name: &str,
+    by_path: &HashMap<&Path, &CachedFile>,
+    searches_package: bool,
+) -> Option<f32> {
+    if importer.extract.defs.iter().any(|d| d.name == name) {
+        return None;
+    }
+    // defined but not exported is a visibility rule the adapter may not model
+    // (Python imports `_private` names fine), not a missing name
+    let defs = &target.extract.defs;
+    if !defs.iter().any(|d| d.is_exported) || defs.iter().any(|d| d.name == name) {
+        return None;
+    }
+    let dir = target.canonical.parent()?;
+    let names_a_module = by_path.keys().any(|p| {
+        let file_is =
+            p.file_stem().and_then(|s| s.to_str()) == Some(name) && p.parent() == Some(dir);
+        let dir_is = p
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            == Some(name)
+            && p.parent().and_then(Path::parent) == Some(dir);
+        file_is || dir_is
+    });
+    if names_a_module {
+        return None;
+    }
+    Some(if searches_package {
+        DANGLING_PACKAGE
+    } else if target.extract.reexports.is_empty() {
+        DANGLING_PLAIN
+    } else {
+        DANGLING_BARREL
+    })
+}
+
+/// The in-repo module a reference that resolved to nothing should have found
+/// its name in, when an import pins one: a bare call through a dangling import,
+/// or a member call on a namespace import whose file has no such export.
+fn dangling_target(r: &RefRec, scope: &ImportScope, idx: &DefIndex) -> Option<(String, f32)> {
+    match (r.kind, r.receiver.as_ref()) {
+        (RefKind::Call, _) if r.qualifier.is_none() => scope.dangling.get(&r.name).cloned(),
+        (RefKind::Member, Some(Receiver::Ident(v))) => {
+            let (file, module) = scope.known_modules.get(v)?;
+            let defined = idx
+                .file_defs
+                .get(file)
+                .is_some_and(|names| names.contains_key(&r.name));
+            (!defined).then(|| (module.clone(), DANGLING_MEMBER))
+        }
+        _ => None,
+    }
 }
 
 /// Exported definitions named `name` anywhere under `target`'s directory, in the
@@ -1207,6 +1333,20 @@ fn resolve_calls(
         // ambiguity and the same edge is emitted once per clause.
         targets.sort_unstable();
         targets.dedup();
+
+        if targets.is_empty() {
+            if let Some((target_module, confidence)) = dangling_target(r, scope, idx) {
+                sink.dangling.push(Dangling {
+                    src: src_id,
+                    module_path: f.module_path.clone(),
+                    name: r.name.clone(),
+                    target_module,
+                    kind: DanglingKind::Call,
+                    site: r.site,
+                    confidence,
+                });
+            }
+        }
 
         let n = targets.len() as f32;
         for t in targets.into_iter().filter(|&t| t != src_id) {

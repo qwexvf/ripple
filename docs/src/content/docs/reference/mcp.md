@@ -81,6 +81,7 @@ Every tool also accepts `root` (see above); it is left out of the table below.
 | `risk` | `target` | `limit` (50) | Churn, bug-density, ownership, and the composite for a symbol or file |
 | `path` | `from`, `to` | `depth` (6), `limit` (3) | How does A reach B? Shortest routes first, with the product of edge confidences |
 | `explain_edge` | `from`, `to` | — | Why are these two connected? Edge kind, confidence, provenance, and site |
+| `dangling` | — | `budget` (50) | References to names their in-repo target does not define, most certain first. Same rows as `ripple dangling --json`; `review_focus` carries the ones that touch the diff |
 | `reindex` | — | — | Rebuild from current source. Call this after the agent edits code |
 
 There is no `search` subcommand on the CLI — it exists only here, because picking the

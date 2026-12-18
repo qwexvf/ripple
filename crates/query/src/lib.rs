@@ -390,6 +390,9 @@ pub struct ReviewResult {
     /// The tests that reach any changed symbol, nearest first, deduplicated:
     /// what to run before trusting the change.
     pub tests_to_run: Vec<TestHit>,
+    /// References in the changed files to names their in-repo target does not
+    /// define, most certain first (#195).
+    pub dangling: Vec<ir::Dangling>,
     /// Reasons most changed symbols share, said once for the diff instead of on
     /// every row, where they could not help pick a row (#194).
     pub notes: Vec<String>,
@@ -679,9 +682,25 @@ pub fn review_focus(
     });
     untested.sort_by_key(|n| n.id.0);
 
+    let mut dangling: Vec<ir::Dangling> = graph
+        .dangling()
+        .iter()
+        // the far end counts too: deleting a function leaves its importers in
+        // untouched files dangling, and those are the callers the diff broke
+        .filter(|d| in_diff(&d.module_path) || in_diff(&d.target_module))
+        .cloned()
+        .collect();
+    dangling.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then(a.module_path.cmp(&b.module_path))
+            .then(a.site.start_line.cmp(&b.site.start_line))
+    });
+
     ReviewResult {
         focus,
         total,
+        dangling,
         missing_cochange: missing,
         untested,
         tests_to_run,
@@ -1429,6 +1448,34 @@ mod tests {
         assert!(review_focus(&graph, &none, &between, 10, "")
             .focus
             .is_empty());
+    }
+
+    /// Review reports a dangling reference at either end of the diff: one in a
+    /// changed file, and one in an untouched file whose import names a changed
+    /// file, which is how a deleted function's callers show up (#195).
+    #[test]
+    fn review_reports_dangling_references_at_both_ends_of_the_diff() {
+        let mut f = node("a.ts", "f");
+        (f.span.start_line, f.span.end_line) = (1, 10);
+        let record = |module: &str, target: &str, name: &str, confidence: f32| ir::Dangling {
+            src: f.id,
+            module_path: module.to_owned(),
+            name: name.to_owned(),
+            target_module: target.to_owned(),
+            kind: ir::DanglingKind::Import,
+            site: f.span,
+            confidence,
+        };
+        let mut graph = InMemoryGraph::from_parts(vec![f.clone()], Vec::new());
+        graph.set_dangling(vec![
+            record("a.ts", "x.ts", "inChanged", 0.6),
+            record("b.ts", "a.ts", "deletedHere", 0.9),
+            record("c.ts", "d.ts", "elsewhere", 0.9),
+        ]);
+        let changed = HashMap::from([("a.ts".to_owned(), vec![(2, 2)])]);
+        let r = review_focus(&graph, &changed, &HashMap::new(), 10, "");
+        let names: Vec<&str> = r.dangling.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["deletedHere", "inChanged"], "most certain first");
     }
 
     /// A symbol with several definition sites is ordinary code — Elixir's

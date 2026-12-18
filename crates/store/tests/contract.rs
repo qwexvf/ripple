@@ -108,7 +108,7 @@ fn run_contract(store: &mut dyn GraphStore) {
     };
     let roots2 = vec![("solo".to_owned(), PathBuf::from("/proj"))];
     store
-        .write_index(&[caller, callee], &[], &[cf2], &roots2)
+        .write_index(&[caller, callee], &[], &[], &[cf2], &roots2)
         .unwrap();
     let graph = store.load().unwrap();
     assert_eq!(graph.node_count(), 2);
@@ -252,4 +252,39 @@ fn owner_dot_member_finds_a_member_inside_its_owner() {
             "{query}: only the changeset inside Event"
         );
     }
+}
+
+/// Dangling records ride with the graph they were resolved from: `load` hands them
+/// back, and the next index replaces them rather than adding to them (#195).
+#[test]
+fn dangling_records_round_trip_and_are_replaced_by_the_next_index() {
+    let path = tmp("dangling");
+    let _ = std::fs::remove_file(&path);
+    let mut store = RedbStore::open(&path);
+    let holder = node("a.ts", "main", NodeKind::Function);
+    let record = ir::Dangling {
+        src: holder.id,
+        module_path: "a.ts".to_owned(),
+        name: "gone".to_owned(),
+        target_module: "util.ts".to_owned(),
+        kind: ir::DanglingKind::Import,
+        site: span(),
+        confidence: 0.9,
+    };
+    store
+        .write_index(std::slice::from_ref(&holder), &[], &[record], &[], &[])
+        .unwrap();
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.dangling().len(), 1);
+    assert_eq!(loaded.dangling()[0].name, "gone");
+    assert_eq!(loaded.dangling()[0].src, holder.id);
+
+    store
+        .write_index(std::slice::from_ref(&holder), &[], &[], &[], &[])
+        .unwrap();
+    assert!(
+        store.load().unwrap().dangling().is_empty(),
+        "a fixed import must not linger from the previous index"
+    );
+    let _ = std::fs::remove_file(&path);
 }

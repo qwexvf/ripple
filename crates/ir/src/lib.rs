@@ -326,6 +326,39 @@ pub struct Edge {
     pub source: EdgeSource,
 }
 
+/// What a [`Dangling`] reference is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DanglingKind {
+    /// An import naming something its in-repo target does not define.
+    Import,
+    /// A call through such an import, or a member call on an imported module that
+    /// has no such member.
+    Call,
+}
+
+/// A reference to a name the graph should contain and does not: an import of a
+/// name its in-repo module neither defines nor re-exports, or a call through
+/// one. In Python, JS, Ruby or Elixir that is a runtime error nothing else
+/// catches, and resolution used to drop it without a trace (#195).
+///
+/// A record, not an edge: there is no node to point at, and invariant 5 forbids
+/// inventing one. `confidence` says how sure resolution is that the name really
+/// is missing rather than reached some way it does not model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Dangling {
+    /// The symbol holding the reference (the module node for top-level code).
+    pub src: SymbolId,
+    /// Module path of the file holding the reference.
+    pub module_path: String,
+    /// The name as written.
+    pub name: String,
+    /// Module path of the in-repo file the reference names.
+    pub target_module: String,
+    pub kind: DanglingKind,
+    pub site: Span,
+    pub confidence: f32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

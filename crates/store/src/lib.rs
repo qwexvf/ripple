@@ -3,7 +3,7 @@
 //! SQL/disk. v0/M1 backend: `redb` (pure-Rust KV). `SamyamaStore` lands in M3.
 
 use anyhow::{Context, Result};
-use ir::{Edge, EdgeKind, Node, NodeKind, SymbolId};
+use ir::{Dangling, Edge, EdgeKind, Node, NodeKind, SymbolId};
 use parse::CachedFile;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,9 @@ const NODES: TableDefinition<u64, &[u8]> = TableDefinition::new("nodes");
 const EDGES: TableDefinition<u64, &[u8]> = TableDefinition::new("edges");
 const EXTRACTS: TableDefinition<&str, &[u8]> = TableDefinition::new("extracts");
 const ROOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("roots");
+/// References to names the indexed code does not define (#195). Derived by
+/// resolution like the edges, and replaced with them on every index.
+const DANGLING: TableDefinition<u64, &[u8]> = TableDefinition::new("dangling");
 /// Path + content hash per indexed file. The same facts as the head of an
 /// `extracts` row, kept apart so a query can ask "is this answer still true?"
 /// without deserializing every AST record in the repo.
@@ -36,7 +39,7 @@ const SHAPE: TableDefinition<&str, &str> = TableDefinition::new("extract_shape")
 /// Also persists the per-file extract cache for incremental re-indexing.
 pub trait GraphStore {
     fn write(&mut self, nodes: &[Node], edges: &[Edge]) -> Result<()>;
-    /// Persist graph, extract cache and roots as one unit.
+    /// Persist graph, dangling records, extract cache and roots as one unit.
     ///
     /// Indexing produces all three from the same pass, so they must land or fail
     /// together: written separately, a crash in between leaves a graph whose cache
@@ -45,6 +48,7 @@ pub trait GraphStore {
         &mut self,
         nodes: &[Node],
         edges: &[Edge],
+        dangling: &[Dangling],
         files: &[CachedFile],
         roots: &[(String, PathBuf)],
     ) -> Result<()>;
@@ -245,6 +249,16 @@ fn shape_matches(rtx: &redb::ReadTransaction) -> bool {
     matches!(t.get("extract"), Ok(Some(v)) if v.value() == parse::extract_cache_key())
 }
 
+fn put_dangling(wtx: &redb::WriteTransaction, dangling: &[Dangling]) -> Result<()> {
+    let _ = wtx.delete_table(DANGLING);
+    let mut t = wtx.open_table(DANGLING)?;
+    for (i, d) in dangling.iter().enumerate() {
+        let bytes = serde_json::to_vec(d)?;
+        t.insert(i as u64, bytes.as_slice())?;
+    }
+    Ok(())
+}
+
 fn put_roots(wtx: &redb::WriteTransaction, roots: &[(String, PathBuf)]) -> Result<()> {
     let _ = wtx.delete_table(ROOTS);
     let mut t = wtx.open_table(ROOTS)?;
@@ -268,12 +282,14 @@ impl GraphStore for RedbStore {
         &mut self,
         nodes: &[Node],
         edges: &[Edge],
+        dangling: &[Dangling],
         files: &[CachedFile],
         roots: &[(String, PathBuf)],
     ) -> Result<()> {
         let db = self.db()?;
         let wtx = db.begin_write()?;
         put_graph(&wtx, nodes, edges)?;
+        put_dangling(&wtx, dangling)?;
         put_extracts(&wtx, files)?;
         put_roots(&wtx, roots)?;
         wtx.commit()?;
@@ -421,7 +437,20 @@ impl GraphStore for RedbStore {
                 edges.push(serde_json::from_slice::<Edge>(v.value())?);
             }
         }
-        Ok(InMemoryGraph::from_parts(nodes, edges))
+        // absent in an index written before dangling records existed, which reads
+        // as "none found", the same as a fresh index of clean code
+        let mut dangling = Vec::new();
+        if let Ok(t) = rtx.open_table(DANGLING) {
+            for row in t.iter()? {
+                let (_k, v) = row?;
+                if let Ok(d) = serde_json::from_slice::<Dangling>(v.value()) {
+                    dangling.push(d);
+                }
+            }
+        }
+        let mut graph = InMemoryGraph::from_parts(nodes, edges);
+        graph.set_dangling(dangling);
+        Ok(graph)
     }
 }
 
@@ -490,6 +519,7 @@ pub struct InMemoryGraph {
     nodes: HashMap<SymbolId, Node>,
     out: HashMap<SymbolId, Vec<Edge>>,
     inc: HashMap<SymbolId, Vec<Edge>>,
+    dangling: Vec<Dangling>,
 }
 
 impl InMemoryGraph {
@@ -508,7 +538,18 @@ impl InMemoryGraph {
             nodes: node_map,
             out,
             inc,
+            dangling: Vec::new(),
         }
+    }
+
+    /// References to names the indexed code does not define (#195).
+    pub fn dangling(&self) -> &[Dangling] {
+        &self.dangling
+    }
+
+    /// Attach the dangling-reference records resolution produced.
+    pub fn set_dangling(&mut self, dangling: Vec<Dangling>) {
+        self.dangling = dangling;
     }
 
     pub fn node_count(&self) -> usize {
