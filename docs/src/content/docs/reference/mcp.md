@@ -59,6 +59,14 @@ ones:
 A dropped key used to read as an answer: a misspelled `root` queried the launch project and
 replied "no symbol 'x'", which invites the caller to conclude the code isn't there.
 
+Values are checked against the same schema. A count must be a non-negative integer and an
+enum must be one of its values, so `"direction": "In"` and `"budget": "5"` are errors
+rather than an outward walk and a default-sized answer:
+
+```json
+{"code": -32603, "message": "argument 'direction' for tool 'neighbors' must be one of \"in\", \"out\", got \"In\""}
+```
+
 ## Tools
 
 Every tool also accepts `root` (see above); it is left out of the table below.

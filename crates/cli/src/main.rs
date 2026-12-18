@@ -3151,20 +3151,55 @@ fn mcp_tools() -> Value {
     ])
 }
 
-/// The argument names a tool accepts, read off its own `inputSchema`.
+/// The properties a tool declares, read off its own `inputSchema`.
 ///
-/// Derived rather than declared so the check can never disagree with the schema
+/// Derived rather than declared so the checks can never disagree with the schema
 /// the agent read out of `tools/list`.
-fn tool_arg_names(tool: &str) -> Option<Vec<String>> {
+fn tool_props(tool: &str) -> Option<serde_json::Map<String, Value>> {
     let tools = mcp_tools();
     let schema = tools
         .as_array()?
         .iter()
         .find(|t| t.get("name").and_then(Value::as_str) == Some(tool))?;
-    let props = schema.get("inputSchema")?.get("properties")?.as_object()?;
-    let mut names: Vec<String> = props.keys().cloned().collect();
+    schema
+        .get("inputSchema")?
+        .get("properties")?
+        .as_object()
+        .cloned()
+}
+
+/// The argument names a tool accepts.
+fn tool_arg_names(tool: &str) -> Option<Vec<String>> {
+    let mut names: Vec<String> = tool_props(tool)?.keys().cloned().collect();
     names.sort();
     Some(names)
+}
+
+/// Why `value` does not fit the property schema `prop`, if it does not.
+///
+/// Only the shapes the tools declare: `integer` (read as a count, so
+/// non-negative), `string`, `enum`, and an `array` of strings.
+fn value_error(prop: &Value, value: &Value) -> Option<String> {
+    if let Some(allowed) = prop.get("enum").and_then(Value::as_array) {
+        return (!allowed.contains(value)).then(|| {
+            let names: Vec<String> = allowed.iter().map(Value::to_string).collect();
+            format!("must be one of {}", names.join(", "))
+        });
+    }
+    let fits = match prop.get("type").and_then(Value::as_str) {
+        Some("integer") => value.as_u64().is_some(),
+        Some("string") => value.is_string(),
+        Some("array") => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string)),
+        _ => true,
+    };
+    (!fits).then(|| match prop.get("type").and_then(Value::as_str) {
+        Some("integer") => "must be a non-negative integer".to_owned(),
+        Some("array") => "must be an array of strings".to_owned(),
+        Some(other) => format!("must be a {other}"),
+        None => "has the wrong type".to_owned(),
+    })
 }
 
 /// Reject arguments a tool does not accept.
@@ -3181,19 +3216,35 @@ fn check_args(tool: &str, args: &Value) -> Result<(), String> {
         .filter(|k| !accepted.contains(k))
         .map(|k| format!("'{k}'"))
         .collect();
-    if unknown.is_empty() {
-        return Ok(());
+    if !unknown.is_empty() {
+        let plural = if unknown.len() == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        return Err(format!(
+            "unknown {plural} for tool '{tool}': {} — accepted: {}",
+            unknown.join(", "),
+            accepted.join(", ")
+        ));
     }
-    let plural = if unknown.len() == 1 {
-        "argument"
-    } else {
-        "arguments"
-    };
-    Err(format!(
-        "unknown {plural} for tool '{tool}': {} — accepted: {}",
-        unknown.join(", "),
-        accepted.join(", ")
-    ))
+    // a value the tool cannot use was read as its default: `direction: "In"`
+    // walked outward and `budget: "5"` returned 20 rows, both answering a
+    // question nobody asked (#186)
+    let props = tool_props(tool).unwrap_or_default();
+    let mut keys: Vec<&String> = given.keys().collect();
+    keys.sort();
+    for key in keys {
+        let (Some(prop), Some(value)) = (props.get(key), given.get(key)) else {
+            continue;
+        };
+        if let Some(why) = value_error(prop, value) {
+            return Err(format!(
+                "argument '{key}' for tool '{tool}' {why}, got {value}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn mcp_text(v: Value) -> Value {
@@ -4549,6 +4600,27 @@ mod tests {
         assert!(check_args("impact", &json!({})).is_ok());
         // an unknown tool is the dispatch's error to report
         assert!(check_args("nope", &json!({ "whatever": 1 })).is_ok());
+    }
+
+    #[test]
+    fn mcp_values_the_tool_cannot_use_are_rejected() {
+        let err = check_args("neighbors", &json!({"symbol": "f", "direction": "In"})).unwrap_err();
+        assert!(
+            err.contains("'direction'") && err.contains("\"in\""),
+            "{err}"
+        );
+        let err = check_args("impact", &json!({"symbol": "f", "budget": "5"})).unwrap_err();
+        assert!(
+            err.contains("'budget'") && err.contains("non-negative integer"),
+            "{err}"
+        );
+        assert!(check_args("impact", &json!({"symbol": "f", "budget": -1})).is_err());
+        assert!(check_args("impact", &json!({"symbol": 3})).is_err());
+        check_args(
+            "neighbors",
+            &json!({"symbol": "f", "direction": "in", "depth": 2}),
+        )
+        .unwrap();
     }
 
     #[test]
