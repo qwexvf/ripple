@@ -190,7 +190,9 @@ the symbol's risk. `--json` carries `confidence`, `weight` and `depth` separatel
 A name that matches several symbols exactly seeds all of them and says so — six unrelated
 `run`s across three languages produce one union that otherwise reads like one symbol's
 blast radius. `--in-file <substr>` narrows the seeds to symbols whose path contains the
-substring, and no match is an error rather than an empty answer.
+substring, and no match is an error rather than an empty answer. Two of them in one file
+(`LineBuffer::fill` and `LineBufferReader::fill`) are told apart by qualified name, which
+the note lists with each one's file and line instead of suggesting `--in-file`.
 
 ## `ripple review [<base>]`
 
